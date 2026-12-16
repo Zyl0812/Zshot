@@ -661,6 +661,8 @@ fn boot_resident(
     // must not quit the process. Upstream gpui posts WM_QUIT when the last
     // window closes; the tray Exit menu is this app's only quit path.
     cx.set_quit_on_last_window_close(false);
+    // Off the UI thread: it takes ~30 ms and nothing here waits for it.
+    std::thread::spawn(crate::capture::warm_up);
     let hwnd = create_hidden_overlapped_window()?;
     *cleanup_hwnd.borrow_mut() = Some(hwnd);
 

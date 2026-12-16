@@ -13,15 +13,16 @@ pub use assets::ToolbarAssets;
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
     actions, black, canvas, div, fill, hsla, outline, point, prelude::*, px, rgb, size, white, App,
     BorderStyle, Bounds, BoxShadow, ContentMask, Context, CursorStyle, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, InteractiveElement, KeyBinding, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels,
-    Point as GpuiPoint, SharedString, Timer, UTF16Selection, Window, WindowBackgroundAppearance,
-    WindowBounds, WindowHandle, WindowKind, WindowOptions,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point as GpuiPoint,
+    SharedString, Timer, UTF16Selection, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowHandle, WindowKind, WindowOptions,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -44,7 +45,7 @@ use crate::geom::{
     hit_test, move_rect, physical_source_rect, resize_rect, Point, Rect, SelectionHitKind,
 };
 use crate::gpui_bridge::present_freeze_from_texture;
-use crate::longcapture::{align_vertical, bgra_to_gray, Stitcher};
+use crate::longcapture::{align_vertical, bgra_to_gray, FrameAlignResult, Stitcher};
 use crate::overlay::annotate::{
     MaskCache, MosaicCache, MosaicTiles, SwatchesModel, TextDraft, TextLayer, ToolbarModel,
 };
@@ -66,10 +67,11 @@ fn complete_export_flags() -> (bool, bool) {
 /// C# RegionCaptureWindow: dash {5,5}, offset = elapsed * -15.
 pub const ANTS_DASH: [f32; 2] = [5.0, 5.0];
 pub const ANTS_SPEED: f32 = -15.0;
-
-pub fn marching_ants_dash_offset(elapsed_secs: f32) -> f32 {
-    elapsed_secs * ANTS_SPEED
-}
+/// Repaint interval while the overlay is up and nothing else asks for a frame.
+/// The ants crawl 15 px/s, so 30 fps already moves them by at most a pixel or so
+/// per step; following a 240 Hz display only burns CPU and GPU. Input does not
+/// wait for this: its handlers `notify` and paint on the next vsync.
+const ANTS_FRAME: Duration = Duration::from_millis(33);
 
 pub fn bench_auto_hide_enabled() -> bool {
     std::env::var_os("ZSHOT_BENCH").is_some()
@@ -128,14 +130,17 @@ pub struct OverlayView {
     has_sel: bool,
     windows: Vec<Rect>,
     /// Monitor bounds in capture-relative coordinates, captured once per
-    /// capture instead of enumerated every frame -- the overlay repaints at
-    /// 60fps for the marching ants, and `active_monitor_rect` is called
+    /// capture instead of enumerated every frame -- the overlay keeps
+    /// repainting for the marching ants, and `active_monitor_rect` is called
     /// several times per frame.
     monitor_rects: Vec<Rect>,
     hit: SelectionHitKind,
     sel_at_press: Rect,
     start: Instant,
     visible: bool,
+    /// An `ANTS_FRAME` timer is pending, so a render caused by input does not
+    /// start a second one.
+    ants_timer: bool,
     mag: Option<(Vec<u8>, u32, u32, u32)>,
     /// Clamped (x, y) the last magnifier readback was taken at, so a mouse
     /// move that lands on the same source pixel skips the GPU round trip.
@@ -143,12 +148,12 @@ pub struct OverlayView {
     editor: Session,
     text_edit: Option<TextDraft>,
     /// Last mosaic readback, keyed by the elements that produced it. The overlay
-    /// repaints every frame; without this each mosaic costs a GPU readback per frame.
+    /// repaints constantly; without this each mosaic costs a GPU readback per frame.
     /// Shared via `Rc` so a cache hit does not clone a tiles Vec that can hold
     /// thousands of entries.
     mosaic_cache: MosaicCache,
     /// Coverage masks for the annotation elements, keyed by the exact element list.
-    /// The overlay repaints every frame for the marching ants; rasterizing the
+    /// The overlay repaints constantly for the marching ants; rasterizing the
     /// strokes again only happens when the annotations actually change.
     mask_cache: MaskCache,
     panel: Option<Panel>,
@@ -209,7 +214,8 @@ struct LongCaptureState {
     w: u32,
     h: u32,
     stitcher: Stitcher,
-    prev_gray: Vec<u8>,
+    /// Shared with the background alignment of the newest frame.
+    prev_gray: Arc<Vec<u8>>,
     status: String,
     /// Bumped per session so a stale poll task from a cancelled session
     /// cannot append into a new one.
@@ -220,6 +226,20 @@ struct LongCaptureState {
     /// started. `None` falls back to `capture_region_bgra` per tick (a fresh
     /// WGC start every 450 ms), same as before this session existed.
     live: Option<LongLive>,
+}
+
+/// What one long-capture poll found.
+enum LongPoll {
+    /// The session is over or replaced, or its height cap was hit.
+    Stop,
+    /// Nothing to align: no new frame, or a transient capture failure.
+    Idle,
+    Frame {
+        px: Vec<u8>,
+        prev_gray: Arc<Vec<u8>>,
+        w: usize,
+        h: usize,
+    },
 }
 
 /// A running WGC session plus what `capture_region_live` needs to crop it:
@@ -458,6 +478,7 @@ impl OverlayView {
             sel_at_press: Rect::new(0.0, 0.0, 0.0, 0.0),
             start: Instant::now(),
             visible: false,
+            ants_timer: false,
             mag: None,
             mag_origin: None,
             editor: Session::new(),
@@ -503,6 +524,7 @@ impl OverlayView {
             sel_at_press: Rect::new(0.0, 0.0, 0.0, 0.0),
             start: Instant::now(),
             visible: true,
+            ants_timer: false,
             mag: None,
             mag_origin: None,
             editor: Session::new(),
@@ -1054,11 +1076,16 @@ impl OverlayView {
         self.long = None;
         set_long_passthrough(window.win32_hwnd(), None);
         // Hide only once the now-empty frame has been committed, so nothing of this
-        // capture survives in gpui's swap chain for the next one to flash. Hiding is
-        // idempotent, and a full-screen topmost window that never goes away would be
-        // far worse than a flash, so a timer hides it regardless if that frame never
-        // arrives.
-        window.on_next_frame(|window, _cx| {
+        // capture survives in gpui's swap chain for the next one to flash. A
+        // full-screen topmost window that never goes away would be far worse than a
+        // flash, so a timer hides it regardless if that frame never arrives. Both
+        // can run after the next capture has reused this window, and must not hide
+        // that one.
+        let view = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            if view.read_with(cx, |v, _| v.visible).unwrap_or(false) {
+                return;
+            }
             let _ = window.wait_for_commit_completion();
             Self::hide_window(window);
         });
@@ -1066,8 +1093,10 @@ impl OverlayView {
             Timer::after(Duration::from_millis(80)).await;
             let _ = cx.update(|cx| {
                 if let Some(handle) = OVERLAY_WINDOW.with(|s| *s.borrow()) {
-                    let _ = handle.update(cx, |_view, window, _cx| {
-                        Self::hide_window(window);
+                    let _ = handle.update(cx, |view, window, _cx| {
+                        if !view.visible {
+                            Self::hide_window(window);
+                        }
                     });
                 }
             });
@@ -1249,7 +1278,7 @@ impl OverlayView {
         if pw != result.w || ph != result.h || !stitcher.fill_first(&px) {
             return;
         }
-        let prev_gray = bgra_to_gray(&px, w, h);
+        let prev_gray = Arc::new(bgra_to_gray(&px, w, h));
         self.long_seq = self.long_seq.wrapping_add(1);
         let gen = self.long_seq;
         self.long = Some(LongCaptureState {
@@ -1320,13 +1349,38 @@ impl OverlayView {
         })
     }
 
+    /// One iteration: grab a fresh frame, SAD-align it against the previous one,
+    /// append the rows that scrolled into view. Only the grab and the append run
+    /// on the UI thread; aligning a 4K-sized region takes tens of milliseconds.
     fn spawn_long_poll(&self, gen: u64, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
                 Timer::after(LONG_POLL).await;
-                match this.update(cx, |this, cx| this.long_tick(gen, cx)) {
+                let (px, prev_gray, w, h) =
+                    match this.update(cx, |this, cx| this.long_grab(gen, cx)) {
+                        Ok(LongPoll::Frame {
+                            px,
+                            prev_gray,
+                            w,
+                            h,
+                        }) => (px, prev_gray, w, h),
+                        Ok(LongPoll::Idle) => continue,
+                        // View gone, session over, or the cap stopped the polling.
+                        Ok(LongPoll::Stop) | Err(_) => break,
+                    };
+                let (px, gray, align) = cx
+                    .background_spawn(async move {
+                        let gray = bgra_to_gray(&px, w, h);
+                        let strip = (h / 4).min(32);
+                        // 0.9, not the C# 0.35: with `score = 1 - SAD/(strip*255)`
+                        // two unrelated frames still score ~0.67, so the low bar
+                        // accepted every scroll that outran the overlap.
+                        let align = align_vertical(&prev_gray, &gray, w, h, strip, 0.9);
+                        (px, gray, align)
+                    })
+                    .await;
+                match this.update(cx, |this, cx| this.long_append(gen, &px, gray, align, cx)) {
                     Ok(true) => {}
-                    // View gone, session over, or the cap stopped the polling.
                     _ => break,
                 }
             }
@@ -1334,15 +1388,21 @@ impl OverlayView {
         .detach();
     }
 
-    /// One poll: fresh frame, SAD-align against the previous one, append the
-    /// rows that scrolled into view. Returns false when the loop should stop.
-    fn long_tick(&mut self, gen: u64, cx: &mut Context<Self>) -> bool {
-        let Some(state) = self.long.as_ref() else {
-            return false;
-        };
-        if state.gen != gen || state.maxed || self.phase != Phase::LongCapturing {
-            return false;
+    /// Whether poll `gen` still belongs to a session that wants frames. Checked
+    /// again after the background alignment: the user may have finished,
+    /// cancelled or restarted meanwhile.
+    fn long_polling(&self, gen: u64) -> bool {
+        self.phase == Phase::LongCapturing
+            && self.long.as_ref().is_some_and(|s| s.gen == gen && !s.maxed)
+    }
+
+    fn long_grab(&self, gen: u64, cx: &mut Context<Self>) -> LongPoll {
+        if !self.long_polling(gen) {
+            return LongPoll::Stop;
         }
+        let Some(state) = self.long.as_ref() else {
+            return LongPoll::Stop;
+        };
         let (ax, ay, w, h) = (state.abs_x, state.abs_y, state.w, state.h);
         let px = match state.live.as_ref() {
             Some(live) => match crate::app::capture_region_live(
@@ -1359,44 +1419,56 @@ impl OverlayView {
             ) {
                 // No new frame since the last poll: nothing scrolled, not an
                 // error -- skip aligning without touching prev_gray.
-                Ok(None) => return true,
+                Ok(None) => return LongPoll::Idle,
                 Ok(Some((px, pw, ph, _))) if pw == w && ph == h => px,
-                Ok(Some(_)) | Err(_) => return true,
+                Ok(Some(_)) | Err(_) => return LongPoll::Idle,
             },
             None => match crate::app::capture_region_bgra(cx, ax, ay, w, h) {
                 // A transient capture failure skips the frame, same as the C# loop.
                 Ok((px, pw, ph, _)) if pw == w && ph == h => px,
-                Ok(_) | Err(_) => return true,
+                Ok(_) | Err(_) => return LongPoll::Idle,
             },
         };
-        let gray = bgra_to_gray(&px, w as usize, h as usize);
+        LongPoll::Frame {
+            px,
+            prev_gray: state.prev_gray.clone(),
+            w: w as usize,
+            h: h as usize,
+        }
+    }
+
+    /// Returns false when the loop should stop.
+    fn long_append(
+        &mut self,
+        gen: u64,
+        px: &[u8],
+        gray: Vec<u8>,
+        align: FrameAlignResult,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.long_polling(gen) {
+            return false;
+        }
         let Some(state) = self.long.as_mut() else {
             return false;
         };
-        let strip = (h as usize / 4).min(32);
-        // 0.9, not the C# 0.35: with `score = 1 - SAD/(strip*255)` two unrelated
-        // frames still score ~0.67, so the low bar accepted every scroll that
-        // outran the overlap.
-        let align = align_vertical(&state.prev_gray, &gray, w as usize, h as usize, strip, 0.9);
+        let (w, h) = (state.w as usize, state.h as usize);
         if !align.accepted {
             return true;
         }
-        let new_rows = h as usize - align.offset_y;
+        let new_rows = h - align.offset_y;
         // <= 2 rows of "new" content is the strip matching itself on a
         // stationary page; appending it would duplicate the seam.
         if new_rows <= 2 {
             return true;
         }
-        if !state
-            .stitcher
-            .append(&px, w as usize, h as usize, align.offset_y)
-        {
+        if !state.stitcher.append(px, w, h, align.offset_y) {
             state.maxed = true;
             state.status = "已达最大高度".to_string();
             cx.notify();
             return false;
         }
-        state.prev_gray = gray;
+        state.prev_gray = Arc::new(gray);
         state.status = format!(
             "已捕获 {} 段 · 共 {} px",
             state.stitcher.segment_count(),
@@ -1935,10 +2007,29 @@ impl EntityInputHandler for OverlayView {
     }
 }
 
+impl OverlayView {
+    fn arm_ants_timer(&mut self, cx: &mut Context<Self>) {
+        if self.ants_timer {
+            return;
+        }
+        self.ants_timer = true;
+        cx.spawn(async move |this, cx| {
+            Timer::after(ANTS_FRAME).await;
+            let _ = this.update(cx, |this, cx| {
+                this.ants_timer = false;
+                if this.visible {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+}
+
 impl Render for OverlayView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.visible {
-            window.request_animation_frame();
+            self.arm_ants_timer(cx);
         }
         // One magnifier readback per painted frame, not one per WM_MOUSEMOVE:
         // `refresh_magnifier_gpu` also short-circuits when the cursor has not
@@ -2100,7 +2191,7 @@ fn paint_overlay(window: &mut Window, bounds: Bounds<Pixels>, paint: OverlayPain
     if let Some(r) = shown {
         let dest = annotate::rect_to_bounds(r, scale);
         window.paint_quad(outline(dest, black(), BorderStyle::Solid));
-        paint_ants(window, dest, start.elapsed().as_secs_f32());
+        paint_ants(window, dest, start.elapsed().as_secs_f32(), scale);
         if phase == Phase::Active && has_sel {
             paint_handles(window, dest, scale);
         }
@@ -2162,33 +2253,61 @@ fn dim_around(full: Bounds<Pixels>, hole: Option<Bounds<Pixels>>) -> Vec<Bounds<
     out
 }
 
-fn ants_dash_array(elapsed: f32) -> Vec<Pixels> {
-    let offset = marching_ants_dash_offset(elapsed);
-    let period = ANTS_DASH[0] + ANTS_DASH[1];
-    let o = ((-offset) % period + period) % period;
-    if o < 0.05 {
-        vec![px(ANTS_DASH[0]), px(ANTS_DASH[1])]
-    } else {
-        vec![px(0.01), px(o), px(ANTS_DASH[0]), px(ANTS_DASH[1])]
+/// The dashes as rectangles in device pixels, walking the edges clockwise from
+/// the top left. They straddle the edge rather than sit on the black outline
+/// inside it: during a long capture the overlay's window region is cut out inside the
+/// selection, so only the outer half is left to see.
+fn ants_rects(w: f32, h: f32, elapsed: f32, scale: f32) -> Vec<[f32; 4]> {
+    let half = ants_half_width(scale);
+    let dash = ANTS_DASH[0] * scale;
+    let period = (ANTS_DASH[0] + ANTS_DASH[1]) * scale;
+    // ANTS_SPEED is a dash *offset* speed: negative moves the dashes forward.
+    let phase = (-elapsed * ANTS_SPEED * scale).rem_euclid(period);
+    let mut out = Vec::new();
+    let mut edge_start = 0.0;
+    for (side, len) in [w, h, w, h].into_iter().enumerate() {
+        // The dash that covers the corner, or the last one before it.
+        let mut s = phase + ((edge_start - phase) / period).floor() * period - edge_start;
+        while s < len {
+            let a = s.max(0.0).round();
+            let b = (s + dash).min(len).round();
+            if b > a {
+                out.push(match side {
+                    0 => [a, -half, b - a, half * 2.0],
+                    1 => [w - half, a, half * 2.0, b - a],
+                    2 => [w - b, h - half, b - a, half * 2.0],
+                    _ => [-half, h - b, half * 2.0, b - a],
+                });
+            }
+            s += period;
+        }
+        edge_start += len;
     }
+    out
 }
 
-fn paint_ants(window: &mut Window, dest: Bounds<Pixels>, elapsed: f32) {
-    let mut path = PathBuilder::stroke(px(1.)).dash_array(&ants_dash_array(elapsed));
-    let origin = dest.origin;
-    let tr = point(dest.origin.x + dest.size.width, dest.origin.y);
-    let br = point(
-        dest.origin.x + dest.size.width,
-        dest.origin.y + dest.size.height,
+/// Whole device pixels on either side of the edge.
+fn ants_half_width(scale: f32) -> f32 {
+    (scale / 2.0).round().max(1.0)
+}
+
+/// Drawn as quads, not a stroked path: one `paint_path` makes gpui clear and
+/// resolve a window-sized 4x MSAA target, every frame, for a dashed line.
+fn paint_ants(window: &mut Window, dest: Bounds<Pixels>, elapsed: f32, scale: f32) {
+    let (w, h) = (
+        f32::from(dest.size.width) * scale,
+        f32::from(dest.size.height) * scale,
     );
-    let bl = point(dest.origin.x, dest.origin.y + dest.size.height);
-    path.move_to(origin);
-    path.line_to(tr);
-    path.line_to(br);
-    path.line_to(bl);
-    path.close();
-    if let Ok(p) = path.build() {
-        window.paint_path(p, white());
+    for [x, y, rw, rh] in ants_rects(w, h, elapsed, scale) {
+        window.paint_quad(fill(
+            Bounds {
+                origin: dest.origin + point(px(x / scale), px(y / scale)),
+                size: size(px(rw / scale), px(rh / scale)),
+            },
+            // Opaque on purpose: gpui adds quad alphas up, so translucent white
+            // over the dim layer comes out grey.
+            white(),
+        ));
     }
 }
 
@@ -2392,9 +2511,6 @@ fn apply_nc_borders(window: RECT, client_origin: POINT, client: RECT, desired: R
 mod tests {
     use super::*;
 
-    /// The dash phase must stay in [0, period) for every elapsed value, including
-    /// large ones: `offset` is negative and grows without bound, so a single `%`
-    /// would hand a negative leading gap to PathBuilder.
     #[test]
     fn hole_gives_up_the_band_under_the_bar() {
         let hole = RECT {
@@ -2421,28 +2537,47 @@ mod tests {
         assert!(cut.top <= cut.bottom, "{cut:?}");
     }
 
+    /// At any time and scale the dashes stay on the edge, cover half of it, and
+    /// run on around the corners instead of restarting there.
     #[test]
-    fn ants_dash_phase_is_never_negative() {
-        for ms in 0..2000 {
-            let arr = ants_dash_array(ms as f32 / 100.0);
-            for p in &arr {
-                assert!(f32::from(*p) >= 0.0, "elapsed={ms} produced {arr:?}");
+    fn ants_cover_half_the_perimeter_at_any_phase() {
+        let (w, h) = (437.0, 211.0);
+        for scale in [1.0, 1.25, 1.5, 2.0, 3.0] {
+            let half = ants_half_width(scale);
+            for step in 0..400 {
+                let rects = ants_rects(w, h, step as f32 * 0.37, scale);
+                let mut length = 0.0;
+                for &[x, y, rw, rh] in &rects {
+                    assert!(x >= -half && y >= -half, "{x},{y}");
+                    assert!(x + rw <= w + half && y + rh <= h + half);
+                    let across = half * 2.0;
+                    length += if rh == across && (y == -half || y == h - half) {
+                        rw
+                    } else {
+                        assert!(rw == across && (x == -half || x == w - half));
+                        rh
+                    };
+                }
+                let dash = ANTS_DASH[0] * scale;
+                let expect = w + h;
+                // Rounding moves each dash by under a pixel, and the path can
+                // start and end inside a dash.
+                let slack = dash + rects.len() as f32;
+                assert!((length - expect).abs() <= slack, "{length} vs {expect}");
             }
         }
     }
 
     #[test]
-    fn ants_dash_wraps_at_one_period() {
-        let period = ANTS_DASH[0] + ANTS_DASH[1];
-        // phase 0 => plain {5,5}, no leading gap.
-        assert_eq!(ants_dash_array(0.0).len(), 2);
-        // one full period later the pattern is back to phase 0.
-        let one_period = period / ANTS_SPEED.abs();
-        assert_eq!(ants_dash_array(one_period).len(), 2);
-        // mid-period inserts a leading gap equal to the phase.
-        let mid = ants_dash_array(0.2);
-        assert_eq!(mid.len(), 4);
-        assert!((f32::from(mid[1]) - 3.0).abs() < 1e-3, "{mid:?}");
+    fn ants_march_clockwise_and_wrap_after_one_period() {
+        let top = |t: f32| ants_rects(400.0, 300.0, t, 1.0);
+        assert_eq!(top(0.0)[0], [0.0, -1.0, 5.0, 2.0]);
+        // 0.2 s at 15 px/s: three pixels further along the top edge.
+        assert_eq!(top(0.2)[0], [3.0, -1.0, 5.0, 2.0]);
+        let period = (ANTS_DASH[0] + ANTS_DASH[1]) / ANTS_SPEED.abs();
+        // Just past the wrap, so float error cannot land on either side of it.
+        assert_eq!(top(period + 0.2), top(0.2));
+        assert!(ants_rects(0.0, 0.0, 1.0, 1.5).is_empty());
     }
 
     #[test]

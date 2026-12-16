@@ -9,8 +9,9 @@ use windows::Graphics::Capture::{
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
+use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Direct3D11::{ID3D11DeviceContext, ID3D11Texture2D};
-use windows::Win32::Graphics::Gdi::HMONITOR;
+use windows::Win32::Graphics::Gdi::{MonitorFromPoint, HMONITOR, MONITOR_DEFAULTTOPRIMARY};
 use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 
@@ -234,9 +235,26 @@ impl Drop for WgcLive {
     }
 }
 
+/// The most recent capture item, held only to keep the OS capture machinery
+/// loaded. With no `GraphicsCaptureItem` alive in the process, the next
+/// `CreateForMonitor` costs ~26 ms instead of ~3 ms -- most of the
+/// hotkey-to-freeze delay. An item is not a session: nothing is captured and no
+/// border or indicator shows while it is idle. One is enough for every monitor,
+/// and replacing it on each capture means a stale one never outlives a shot.
+static WARM_ITEM: Mutex<Option<GraphicsCaptureItem>> = Mutex::new(None);
+
+/// Pays the cold start once at boot so the first hotkey is as fast as the rest.
+/// Safe on any thread; a failure only means the first capture is slower.
+pub fn warm_up() {
+    let primary = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
+    let _ = create_item_for_monitor(primary);
+}
+
 fn create_item_for_monitor(monitor: HMONITOR) -> Result<GraphicsCaptureItem> {
     let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-    unsafe { interop.CreateForMonitor(monitor).map_err(Into::into) }
+    let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(monitor)? };
+    *WARM_ITEM.lock().unwrap_or_else(|p| p.into_inner()) = Some(item.clone());
+    Ok(item)
 }
 
 fn start_item(

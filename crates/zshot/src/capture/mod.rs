@@ -8,7 +8,7 @@ pub use monitors::{
     dxgi_allowed, enumerate_monitors, foreground_covers_monitor, monitor_from_foreground,
     query_monitor_exclusive, virtual_desktop, MonitorInfo, VirtualDesktop,
 };
-pub use wgc::{start_live, WgcLive};
+pub use wgc::{start_live, warm_up, WgcLive};
 
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D};
 use windows::Win32::Graphics::Dxgi::Common::{
