@@ -75,6 +75,7 @@ Zshot 最初基于 [Starshot](https://github.com/loliri/Starshot) 二次开发�
 选区里的文字一键提取，识别结果可整段复制。
 
 - 模型是 **PP-OCRv6 Small**，随发布包一起分发，装完即用，不需要联网下载
+- 「设置 → 文字识别」可开启**快速模式**（PP-OCRv6 Tiny），识别快约 3 倍；代价是不支持日文，部分繁体字认不出，所以默认关闭
 - 多语言单模型：简体中文、繁体中文、英文、日文及拉丁语系
 - **全程本地推理，截图不上传**
 - 首次调用加载模型约 160 ms，之后会话保留 60 秒，空闲超时自动释放，不长期占内存
@@ -122,7 +123,7 @@ Rust 版仍在补齐以下 C# 版已有的能力：
 
 ## 已知限制
 
-- OCR 典型选区约 1 秒出结果（CPU 推理的固有开销），识别中会显示状态提示
+- OCR 在文字多的选区上约需 1 秒（CPU 推理的固有开销），识别中会显示状态提示；快速模式可缩短到约三分之一
 - 长截图需要手动滚动，不会自动滚屏；单次滚动超过选区高度的帧会被丢弃
 - 翻译依赖你自己提供的 API，程序不内置任何翻译服务
 
@@ -142,7 +143,7 @@ crates/zshot/src/
 ├── settings/     设置窗口（GPUI）
 ├── platform/     托盘、全局热键、Win32 杂项
 ├── ocr/          PP-OCRv6 推理，60 秒空闲自动卸载
-├── codec/        WIC PNG 编码
+├── codec/        PNG 编码、剪贴板
 ├── translate.rs  WinHTTP 直连 OpenAI 兼容接口
 ├── update.rs     GitHub Releases 更新检查
 └── pin.rs / longcapture.rs / hdr.rs / exclusive.rs / perf.rs …
@@ -155,8 +156,8 @@ UI 用 vendored GPUI 0.2.2（`third_party/gpui`），本地补丁是 `patches/gp
 | UI | GPUI 0.2.2（vendored） |
 | 图形 | D3D11 + DirectComposition + Direct2D |
 | 捕获 | Windows.Graphics.Capture / DXGI Output Duplication |
-| 编码 | WIC（PNG） |
-| OCR | oar-ocr（ONNX Runtime）+ PP-OCRv6 Small |
+| 编码 | png crate（PNG） |
+| OCR | oar-ocr（ONNX Runtime）+ PP-OCRv6 Small / Tiny |
 | 网络 | WinHTTP（翻译、更新检查） |
 | 密钥 | Windows 凭据管理器 |
 
@@ -164,7 +165,7 @@ UI 用 vendored GPUI 0.2.2（`third_party/gpui`），本地补丁是 `patches/gp
 
 ### 前置要求
 
-- Rust stable（MSVC 工具链）
+- Rust 1.98.1（MSVC 工具链）。版本由 `rust-toolchain.toml` 锁定，rustup 会自动选用；较新的 1.100.1 目前编译不过 `ort-sys`
 - Windows 10/11 SDK
 
 ### 步骤
@@ -198,10 +199,10 @@ set ZSHOT_MODELS=F:\own\Zshot-rust\models\v6
 HDR 屏幕下捕获走 scRGB + GPU tone mapping，理论上不会发灰。若遇到请提 issue 并附显示器型号。
 
 **OCR 第一次特别慢？**
-首次调用要加载 ONNX 模型（约 160~400 ms），之后 60 秒内复用同一会话。稳定后典型选区约 1 秒。
+首次调用要加载 ONNX 模型（约 160~400 ms），之后 60 秒内复用同一会话。稳定后小选区不到 0.1 秒，文字很多的大选区约 1 秒；嫌慢可以开快速模式。
 
 **OCR 认不出某种语言？**
-PP-OCRv6 Small 覆盖中日英与拉丁语系。韩文、阿拉伯文等不在支持范围内。
+PP-OCRv6 Small 覆盖中日英与拉丁语系；快速模式的 Tiny 不含日文，繁体也不全，遇到认不出先关掉它。韩文、阿拉伯文等不在支持范围内。
 
 **翻译报错？**
 先确认 Base URL 填的是兼容 OpenAI 格式的地址（通常以 `/v1` 结尾即可，程序会自动补 `/chat/completions`）。错误信息会直接显示 API 返回的状态码。

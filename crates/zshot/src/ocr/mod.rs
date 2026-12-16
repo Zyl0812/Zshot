@@ -2,7 +2,7 @@
 
 pub mod reading_order;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -13,29 +13,76 @@ use oar_ocr::oarocr::{OAROCRBuilder, OAROCR};
 use crate::error::{Error, Result};
 use reading_order::Block;
 
-const DET_MODEL: &str = "PP-OCRv6_det_small.onnx";
-const REC_MODEL: &str = "PP-OCRv6_rec_small.onnx";
-const DICT: &str = "ppocrv6_dict.txt";
+/// One detection + recognition pair and the dictionary it was trained with.
+#[derive(Debug, PartialEq, Eq)]
+struct ModelSet {
+    label: &'static str,
+    det: &'static str,
+    rec: &'static str,
+    dict: &'static str,
+}
 
-/// Loading the models costs ~160 ms, so the session is worth keeping between
+const SMALL: ModelSet = ModelSet {
+    label: "PP-OCRv6 Small",
+    det: "PP-OCRv6_det_small.onnx",
+    rec: "PP-OCRv6_rec_small.onnx",
+    dict: "ppocrv6_dict.txt",
+};
+
+/// 3-4x faster on the CPU, but its dictionary is a third the size: no kana at
+/// all and many traditional characters missing. Hence opt-in. The file names
+/// must keep "tiny": oar-ocr picks its recognition batch size by it.
+const TINY: ModelSet = ModelSet {
+    label: "PP-OCRv6 Tiny",
+    det: "PP-OCRv6_det_tiny.onnx",
+    rec: "PP-OCRv6_rec_tiny.onnx",
+    dict: "ppocrv6_tiny_dict.txt",
+};
+
+impl ModelSet {
+    fn missing_file(&self, dir: &Path) -> Option<PathBuf> {
+        [self.det, self.rec, self.dict]
+            .iter()
+            .map(|f| dir.join(f))
+            .find(|p| !p.is_file())
+    }
+}
+
+/// Fast mode only holds when its files are there: `modelsDir` may point at a
+/// folder from before they shipped, and slow OCR beats none.
+fn pick_models(fast: bool, dir: &Path) -> &'static ModelSet {
+    if fast && TINY.missing_file(dir).is_none() {
+        &TINY
+    } else {
+        &SMALL
+    }
+}
+
+/// Loading the models costs 60-160 ms, so the session is worth keeping between
 /// clicks — but a tray-resident app must not sit on an ORT arena forever.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 struct Engine {
     ocr: OAROCR,
+    models: &'static ModelSet,
     last_used: Instant,
 }
 
 static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
 
-/// Blocking: ~130 ms warm, ~290 ms cold. Call it off the UI thread.
+/// Blocking, from tens of milliseconds to about a second depending on how much
+/// text there is. Call it off the UI thread.
 pub fn recognize(bgra: &[u8], w: u32, h: u32, stride: u32) -> Result<String> {
     let image = to_rgb(bgra, w, h, stride)?;
 
+    let dir = models_dir()?;
+    let models = pick_models(crate::config::get().ocr.fast, &dir);
     let mut guard = lock();
-    if guard.is_none() {
+    // Also when the fast-mode setting changed since the last recognition.
+    if guard.as_ref().is_none_or(|e| e.models != models) {
         *guard = Some(Engine {
-            ocr: build()?,
+            ocr: build(models, &dir)?,
+            models,
             last_used: Instant::now(),
         });
     }
@@ -65,14 +112,11 @@ pub fn recognize(bgra: &[u8], w: u32, h: u32, stride: u32) -> Result<String> {
 }
 
 /// What the settings page reports as the active engine. There is no fallback
-/// recognizer in this build, so a missing model means OCR is simply off.
-pub fn models_available() -> bool {
-    let Ok(dir) = models_dir() else {
-        return false;
-    };
-    [DET_MODEL, REC_MODEL, DICT]
-        .iter()
-        .all(|f| dir.join(f).is_file())
+/// recognizer in this build, so `None` -- files missing -- means OCR is off.
+pub fn active_engine() -> Option<&'static str> {
+    let dir = models_dir().ok()?;
+    let models = pick_models(crate::config::get().ocr.fast, &dir);
+    models.missing_file(&dir).is_none().then_some(models.label)
 }
 
 /// A panic while holding the lock must not disable OCR for the rest of the
@@ -81,20 +125,14 @@ fn lock() -> std::sync::MutexGuard<'static, Option<Engine>> {
     ENGINE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn build() -> Result<OAROCR> {
-    let dir = models_dir()?;
-    for file in [DET_MODEL, REC_MODEL, DICT] {
-        if !dir.join(file).is_file() {
-            return Err(Error::new(format!(
-                "OCR model missing: {}",
-                dir.join(file).display()
-            )));
-        }
+fn build(models: &ModelSet, dir: &Path) -> Result<OAROCR> {
+    if let Some(file) = models.missing_file(dir) {
+        return Err(Error::new(format!("OCR model missing: {}", file.display())));
     }
     OAROCRBuilder::new(
-        dir.join(DET_MODEL).to_string_lossy().into_owned(),
-        dir.join(REC_MODEL).to_string_lossy().into_owned(),
-        dir.join(DICT).to_string_lossy().into_owned(),
+        dir.join(models.det).to_string_lossy().into_owned(),
+        dir.join(models.rec).to_string_lossy().into_owned(),
+        dir.join(models.dict).to_string_lossy().into_owned(),
     )
     // PaddleOCR's own PP-OCRv6 defaults; they hold up on screen text.
     .text_detection_config(TextDetectionConfig {
@@ -126,7 +164,7 @@ fn models_dir() -> Result<PathBuf> {
         return Ok(shipped);
     }
     // ponytail: a `cargo run` build sits in `target\`, where the packaged
-    // `models\v6` is not. The repo copy is the same three files, so fall back
+    // `models\v6` is not. The repo copy is the same files, so fall back
     // to it rather than making every developer set ZSHOT_MODELS.
     Ok(PathBuf::from(REPO_MODELS))
 }
@@ -190,6 +228,16 @@ mod tests {
         assert_eq!(img.get_pixel(1, 0).0, [60, 50, 40]);
         assert_eq!(img.get_pixel(0, 1).0, [90, 80, 70]);
         assert_eq!(img.get_pixel(1, 1).0, [120, 110, 100]);
+    }
+
+    /// Both sets ship in the repo, and `release.yml` copies that folder whole.
+    #[test]
+    fn fast_mode_picks_tiny_only_when_its_files_exist() {
+        let repo = Path::new(REPO_MODELS);
+        assert_eq!(SMALL.missing_file(repo), None);
+        assert_eq!(*pick_models(true, repo), TINY);
+        assert_eq!(*pick_models(false, repo), SMALL);
+        assert_eq!(*pick_models(true, Path::new("no-such-dir")), SMALL);
     }
 
     #[test]

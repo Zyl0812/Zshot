@@ -52,6 +52,9 @@ impl Default for Hotkeys {
 pub struct Ocr {
     /// Overrides the default `<exe dir>\models\v6`.
     pub models_dir: Option<PathBuf>,
+    /// Use the tiny model: several times faster, but no Japanese and only
+    /// partial traditional Chinese.
+    pub fast: bool,
 }
 
 /// Defaults match the C# `AppConfig` so both builds behave the same when the
@@ -232,6 +235,7 @@ mod tests {
             assert_eq!(s.translation.timeout_seconds, 30, "{text:?}");
             assert!(s.translation.base_url.is_empty(), "{text:?}");
             assert!(s.ocr.models_dir.is_none(), "{text:?}");
+            assert!(!s.ocr.fast, "{text:?}");
             assert!(s.screenshot.hidden_toolbar_items.is_empty(), "{text:?}");
         }
     }
@@ -248,7 +252,7 @@ mod tests {
     fn keys_are_camel_case() {
         let s = parse(
             r#"{
-              "ocr": {"modelsDir": "D:/models/v6"},
+              "ocr": {"modelsDir": "D:/models/v6", "fast": true},
               "screenshot": {"hiddenToolbarItems": ["text", "redo"]},
               "translation": {
                 "baseUrl": "https://x/v1",
@@ -263,6 +267,7 @@ mod tests {
             s.ocr.models_dir.as_deref(),
             Some(std::path::Path::new("D:/models/v6"))
         );
+        assert!(s.ocr.fast);
         assert_eq!(s.screenshot.hidden_toolbar_items, ["text", "redo"]);
         assert_eq!(s.translation.base_url, "https://x/v1");
         assert_eq!(s.translation.model, "qwen-plus");
@@ -280,6 +285,7 @@ mod tests {
         before.translation.prompt = "be terse".into();
         before.screenshot.hidden_toolbar_items = vec!["text".into()];
         before.ocr.models_dir = Some(PathBuf::from("D:/models/v6"));
+        before.ocr.fast = true;
 
         let after = parse(&serde_json::to_string_pretty(&before).expect("serializes"));
 
@@ -295,6 +301,7 @@ mod tests {
             before.screenshot.hidden_toolbar_items
         );
         assert_eq!(after.ocr.models_dir, before.ocr.models_dir);
+        assert_eq!(after.ocr.fast, before.ocr.fast);
         assert_eq!(after.screenshot.annotation.stroke_color, "#FA3C3C");
     }
 

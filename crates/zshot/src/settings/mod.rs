@@ -180,7 +180,7 @@ const MOSAIC_BLOCKS: [(&str, i32); 4] = [
 pub struct SettingsView {
     page: Page,
     settings: Settings,
-    engine: SharedString,
+    engine: Option<&'static str>,
     status: SharedString,
     status_error: bool,
     open_select: Option<SelectId>,
@@ -269,11 +269,7 @@ impl SettingsView {
         Self {
             page: Page::Screenshot,
             settings,
-            engine: if crate::ocr::models_available() {
-                "PP-OCRv6 Small".into()
-            } else {
-                "模型缺失，识别不可用".into()
-            },
+            engine: crate::ocr::active_engine(),
             status: SharedString::default(),
             status_error: false,
             open_select: None,
@@ -811,20 +807,38 @@ impl SettingsView {
                     .flex_row()
                     .items_center()
                     .gap(px(8.))
-                    .child(div().w(px(7.)).h(px(7.)).rounded(px(4.)).bg(
-                        if crate::ocr::models_available() {
-                            theme::success()
-                        } else {
-                            theme::danger()
-                        },
-                    ))
+                    .child(
+                        div()
+                            .w(px(7.))
+                            .h(px(7.))
+                            .rounded(px(4.))
+                            .bg(if self.engine.is_some() {
+                                theme::success()
+                            } else {
+                                theme::danger()
+                            }),
+                    )
                     .child(
                         div()
                             .text_size(px(13.))
                             .text_color(theme::secondary_fg())
-                            .child(self.engine.clone()),
+                            .child(self.engine.unwrap_or("模型缺失，识别不可用")),
                     ),
             );
+        let fast = widgets::card(
+            "快速模式",
+            Some("改用更小的模型，识别快约 3 倍。不支持日文，部分繁体字认不出。".into()),
+        )
+        .child(
+            widgets::toggle("ocr-fast", self.settings.ocr.fast).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.settings.ocr.fast = !this.settings.ocr.fast;
+                    this.persist(cx);
+                    this.engine = crate::ocr::active_engine();
+                }),
+            ),
+        );
 
         let current = self.settings.translation.target_language.clone();
         let rows = LANGUAGES
@@ -876,6 +890,7 @@ impl SettingsView {
             .flex()
             .flex_col()
             .child(engine)
+            .child(fast)
             .child(widgets::group_header("翻译"))
             .child(
                 div()
