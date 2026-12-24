@@ -83,6 +83,7 @@ unsafe extern "C" {
     ) -> i32;
     fn zshot_ren_overlay_hide(ren: Handle, window: Handle);
     fn zshot_ren_overlay_is_visible(window: Handle) -> i32;
+    fn zshot_ren_overlay_exclude_from_capture(window: Handle);
     fn zshot_ren_overlay_set_cutout(
         window: Handle,
         hole_x: i32,
@@ -649,6 +650,12 @@ impl Window {
         }
     }
 
+    /// Keeps the overlay out of captures until the hole is closed again. Waits until this works.
+    pub fn exclude_from_capture(&self) {
+        unsafe { zshot_ren_overlay_exclude_from_capture(self.handle) }
+    }
+
+    /// Also ends [`Self::exclude_from_capture`].
     pub fn clear_cut_out(&self) {
         self.cut_out(IRect::default(), IRect::default());
     }
@@ -903,9 +910,10 @@ mod tests {
     #[test]
     fn overlay_shows_hides_and_reports_its_first_frame() {
         let frozen = Frozen::new();
-        const TOPMOST_TOOL_WINDOW_HIDDEN_FROM_CAPTURE: u32 = 63;
+        const TOPMOST_TOOL_WINDOW: u32 = 55;
+        const HIDDEN_FROM_CAPTURE: u32 = 8;
         let invariants = || unsafe { zshot_ren_verify_overlay_invariants(frozen.overlay.handle) };
-        assert_eq!(invariants(), TOPMOST_TOOL_WINDOW_HIDDEN_FROM_CAPTURE);
+        assert_eq!(invariants(), TOPMOST_TOOL_WINDOW);
         assert!(!frozen.overlay.is_visible());
 
         let mut list = DrawList::default();
@@ -925,12 +933,17 @@ mod tests {
             assert_eq!(frozen.frames_shown(), 1, "signal = {signal}");
             assert!(frozen.overlay.present(&list, false));
             assert_eq!(frozen.frames_shown(), 0, "only the first frame is reported");
+            // NVIDIA's instant replay stops if this is set during normal use.
+            assert_eq!(invariants(), TOPMOST_TOOL_WINDOW);
+            frozen.overlay.exclude_from_capture();
             let hole = IRect::new(100, 100, 200, 100);
             frozen.overlay.cut_out(hole, IRect::new(100, 180, 200, 44));
+            assert_eq!(invariants(), TOPMOST_TOOL_WINDOW | HIDDEN_FROM_CAPTURE);
             frozen.overlay.clear_cut_out();
+            assert_eq!(invariants(), TOPMOST_TOOL_WINDOW);
             frozen.overlay.hide();
             assert!(!frozen.overlay.is_visible());
-            assert_eq!(invariants(), TOPMOST_TOOL_WINDOW_HIDDEN_FROM_CAPTURE);
+            assert_eq!(invariants(), TOPMOST_TOOL_WINDOW);
         }
     }
 

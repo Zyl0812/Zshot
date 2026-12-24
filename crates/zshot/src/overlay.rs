@@ -1103,6 +1103,8 @@ impl Shot {
         let area = selected.offset(self.rect.x, self.rect.y);
         let monitors = screen.capturer.monitors();
         let monitor = monitors.iter().find(|monitor| monitor.rect.contains(area));
+        // From now on, what is below the overlay is captured.
+        screen.window.exclude_from_capture();
         let live = monitor.and_then(|monitor| screen.capturer.open_live(monitor));
         // The first grab decides whether the fast way works at all.
         let first = live.as_ref().and_then(|live| live.grab(area));
@@ -1111,6 +1113,7 @@ impl Shot {
         let stitcher =
             first.and_then(|first| Stitcher::new(first.bgra, first.width, longcapture::MAX_HEIGHT));
         let Some(stitcher) = stitcher else {
+            screen.window.clear_cut_out();
             self.panel = Some(Panel::done("长截图失败", "首帧捕获失败"));
             return Outcome::Redraw;
         };
@@ -1693,6 +1696,44 @@ mod tests {
         f.click_item(Item::Color);
         f.click_item(Item::Color);
         assert!(!f.shot().editor.color_open);
+    }
+
+    /// Other tests put windows on the screen too, so it only runs on request.
+    #[test]
+    #[ignore = "needs the screen to itself"]
+    fn captures_never_show_the_overlay() {
+        const BLUE: [u8; 4] = [200, 60, 20, 255];
+        let mut f = Fixture::new();
+        let frame = f.overlay.screen.capturer.capture().unwrap().rect();
+        // Something still below the overlay, larger than the selection.
+        let mut pins = crate::pin::Pins::new(f.overlay.screen.renderer.clone());
+        let below = Image {
+            bgra: BLUE.repeat(500 * 400),
+            width: 500,
+            height: 400,
+        };
+        assert!(pins.add(below, frame.x, frame.y));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let is_clean = |image: &Image| image.pixels().iter().all(|pixel| *pixel == BLUE);
+        for _ in 0..3 {
+            f.open_and_select();
+            f.click_item(Item::Rect);
+            f.drag((100.0, 100.0), (250.0, 200.0));
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            f.click_item(Item::LongCapture);
+            let Phase::LongCapture(capture) = &mut f.shot().phase else {
+                panic!();
+            };
+            let stitcher = Stitcher::new(vec![0; 4], 1, 1).unwrap();
+            let first = std::mem::replace(&mut capture.stitcher, stitcher).finish();
+            assert!(is_clean(&first), "long capture");
+            f.key(key::ESCAPE, false);
+            std::thread::sleep(std::time::Duration::from_millis(30));
+
+            f.overlay.close();
+            let next = f.overlay.screen.capturer.capture().unwrap();
+            assert!(is_clean(&next.read(SNAP).unwrap()), "next screenshot");
+        }
     }
 
     #[test]

@@ -189,7 +189,7 @@ void     zshot_ren_shutdown(uint64_t ren);
 // Cached single-HWND topmost DirectComposition freeze overlay (2 visuals: freeze under UI)
 uint64_t zshot_ren_overlay_create(uint64_t ren);
 // Attaches sdr_texture to freeze visual (visual 0), resizes to virtual screen (vx,vy,vw,vh),
-// enforces WDA_EXCLUDEFROMCAPTURE, shows window, and arms WM_APP+32 sentinel on next commit.
+// shows window, and arms WM_APP+32 sentinel on next commit.
 int32_t  zshot_ren_overlay_show_freeze(
     uint64_t ren, uint64_t overlay, uint64_t sdr_texture,
     int32_t vx, int32_t vy, int32_t vw, int32_t vh
@@ -197,6 +197,10 @@ int32_t  zshot_ren_overlay_show_freeze(
 // Detaches freeze swapchain, hides HWND, marks hidden=true (guarded against WM_DISPLAYCHANGE).
 void     zshot_ren_overlay_hide(uint64_t ren, uint64_t overlay);
 int32_t  zshot_ren_overlay_is_visible(uint64_t overlay);
+// Hides the overlay from screen capture while it stays on the screen, and waits until that has taken effect. Only for
+// long capture, which photographs what is below: NVIDIA's instant replay stops as soon as such a window is visible.
+// Undone by clearing the cutout and by hiding the overlay.
+void     zshot_ren_overlay_exclude_from_capture(uint64_t overlay);
 // Sets SetWindowRgn click-through cutout hole for long-capture (hole_w==0 clears region).
 void     zshot_ren_overlay_set_cutout(
     uint64_t overlay,

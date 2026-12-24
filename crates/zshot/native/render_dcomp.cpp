@@ -392,13 +392,14 @@ static void push_event(ZshotRenderer *ren, const ZshotUiEvent &ev) {
     }
 }
 
-static void ensure_exclude_from_capture(HWND hwnd) {
+static void set_excluded_from_capture(HWND hwnd, bool excluded) {
     if (!hwnd) return;
+    const DWORD wanted = excluded ? ZSHOT_WDA_EXCLUDEFROMCAPTURE : WDA_NONE;
     DWORD aff = 0;
-    if (GetWindowDisplayAffinity(hwnd, &aff) && aff == ZSHOT_WDA_EXCLUDEFROMCAPTURE) {
+    if (GetWindowDisplayAffinity(hwnd, &aff) && aff == wanted) {
         return;
     }
-    SetWindowDisplayAffinity(hwnd, ZSHOT_WDA_EXCLUDEFROMCAPTURE);
+    SetWindowDisplayAffinity(hwnd, wanted);
 }
 
 static void apply_ime_position(ZshotWindow *win) {
@@ -2204,8 +2205,6 @@ uint64_t zshot_ren_overlay_create(uint64_t ren_h) {
         win->placed_once = true;
     }
 
-    SetWindowDisplayAffinity(win->hwnd, ZSHOT_WDA_EXCLUDEFROMCAPTURE);
-
     if (FAILED(init_window_dcomp(ren, win, true))) {
         unlink_and_destroy_window(ren, win);
         return 0;
@@ -2236,7 +2235,6 @@ int32_t zshot_ren_overlay_show_freeze(
     if (ov->has_cutout_rgn) {
         SetWindowRgn(ov->hwnd, nullptr, FALSE);
         ov->has_cutout_rgn = false;
-        ensure_exclude_from_capture(ov->hwnd);
     }
     safe_release(ov->freeze_d2d_bmp);
     safe_release(ov->freeze_src_tex);
@@ -2340,7 +2338,7 @@ int32_t zshot_ren_overlay_show_freeze(
         }
     }
     ov->placed_once = true;
-    ensure_exclude_from_capture(ov->hwnd);
+    set_excluded_from_capture(ov->hwnd, false);
     ov->pending_commit = true;
     return 1;
 }
@@ -2364,7 +2362,7 @@ void zshot_ren_overlay_hide(uint64_t ren_h, uint64_t overlay_h) {
         SetWindowRgn(ov->hwnd, nullptr, FALSE);
         ov->has_cutout_rgn = false;
     }
-    ensure_exclude_from_capture(ov->hwnd);
+    set_excluded_from_capture(ov->hwnd, false);
 
     // Clear UI swapchain to transparent & detach freeze visual so next shot never flashes stale content
     if (ren && ren->d2d_ctx && ov->ui_swap && ov->ui_target_bmp) {
@@ -2398,6 +2396,15 @@ int32_t zshot_ren_overlay_is_visible(uint64_t overlay_h) {
     return (ov->visible && !ov->hidden && IsWindowVisible(ov->hwnd)) ? 1 : 0;
 }
 
+void zshot_ren_overlay_exclude_from_capture(uint64_t overlay_h) {
+    ZshotWindow *ov = as_win(overlay_h);
+    if (!ov || !ov->hwnd) return;
+    set_excluded_from_capture(ov->hwnd, true);
+    // Takes effect with the next frame that DWM composes; the first flush may end with one already under way.
+    DwmFlush();
+    DwmFlush();
+}
+
 void zshot_ren_overlay_set_cutout(
     uint64_t overlay_h,
     int32_t hole_x, int32_t hole_y, int32_t hole_w, int32_t hole_h,
@@ -2409,8 +2416,8 @@ void zshot_ren_overlay_set_cutout(
         if (ov->has_cutout_rgn) {
             SetWindowRgn(ov->hwnd, nullptr, TRUE);
             ov->has_cutout_rgn = false;
-            ensure_exclude_from_capture(ov->hwnd);
         }
+        set_excluded_from_capture(ov->hwnd, false);
         return;
     }
     HRGN full = CreateRectRgn(0, 0, ov->width, ov->height);
@@ -2432,7 +2439,7 @@ void zshot_ren_overlay_set_cutout(
     } else {
         ov->has_cutout_rgn = true;
     }
-    ensure_exclude_from_capture(ov->hwnd);
+    set_excluded_from_capture(ov->hwnd, true);
 }
 
 int32_t zshot_ren_overlay_cached_pixel(
