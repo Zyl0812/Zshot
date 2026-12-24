@@ -1,12 +1,13 @@
 ; Zshot installer — build with:
 ;   "C:\Users\admin\AppData\Local\Programs\Inno Setup 6\ISCC.exe" installer\zshot.iss
-; Payload mirrors the portable layout: Zshot.exe + DirectML.dll + models\v6,
-; which is exactly what ocr::models_dir expects next to the exe.
+; after collecting the files, which are the same as in the portable zip:
+;   powershell -File installer\stage.ps1 dist\Zshot-v<version>
 
 // release.yml injects /DAppVersion=<tag>; the fallback matches Cargo.toml.
 #ifndef AppVersion
 #define AppVersion "0.3.0"
 #endif
+#define Payload "..\dist\Zshot-v" + AppVersion
 
 [Setup]
 AppId={{8F3A5C2E-9B7D-4E1F-A6C3-2D5E8F0B1A47}
@@ -41,9 +42,11 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Name: "autostart"; Description: "开机自动启动"; GroupDescription: "其他选项:"; Flags: unchecked
 
 [Files]
-Source: "..\target\release\Zshot.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\target\release\DirectML.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\models\v6\*"; DestDir: "{app}\models\v6"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#Payload}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[InstallDelete]
+; Left over from 0.3.0 and older.
+Type: files; Name: "{app}\DirectML.dll"
 
 [Icons]
 Name: "{group}\Zshot"; Filename: "{app}\Zshot.exe"

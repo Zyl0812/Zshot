@@ -11,18 +11,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1 # keep in step with rust-toolchain.toml
       - run: cargo build --release --locked
-      # The exe looks for models\v6 next to itself, so both packages have to carry
-      # them: without this the OCR and translate buttons are dead on a fresh machine.
-      # DirectML.dll is the OCR GPU backend; ship it too.
       - name: Stage zip
         run: |
           $dir = "dist/Zshot-${{ github.ref_name }}"
-          New-Item -ItemType Directory -Force $dir | Out-Null
-          Copy-Item target/release/Zshot.exe $dir
-          Copy-Item target/release/DirectML.dll $dir
-          Copy-Item LICENSE $dir
-          New-Item -ItemType Directory -Force "$dir/models/v6" | Out-Null
-          Copy-Item models/v6/* "$dir/models/v6"
+          installer/stage.ps1 $dir
           Compress-Archive -Path $dir -DestinationPath "dist/Zshot-${{ github.ref_name }}-x64.zip"
       # Build the installer on the runner so every released artifact is
       # reproducible from the tagged commit (a SignPath requirement).

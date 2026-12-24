@@ -24,7 +24,7 @@
 
 全程不出现主窗口。没有启动器，没有欢迎页，没有图库。设置是从托盘单独打开的一个窗口，关掉它进程不退出。
 
-本仓库是 Zshot 的 **Rust 重写版**：GPUI 界面、单 HWND 冻结覆盖层、DirectComposition 合成，目标是更小的体积与更快的冷启动。功能上对齐 C# 版的主干流程，尚未补齐的部分见[与 C# 版的差距](#与-c-版的差距)。
+本仓库是 Zshot 的 **Rust 重写版**：单 HWND 冻结覆盖层，界面直接用 Direct2D 绘制、DirectComposition 合成，不依赖 GUI 框架，目标是更小的体积与更快的启动。功能上对齐 C# 版的主干流程，尚未补齐的部分见[与 C# 版的差距](#与-c-版的差距)。
 
 Zshot 最初基于 [Starshot](https://github.com/loliri/Starshot) 二次开发。
 
@@ -130,34 +130,34 @@ Rust 版仍在补齐以下 C# 版已有的能力：
 ## 系统要求
 
 - Windows 10 / 11，x64
+- CPU 需支持 AVX2（Intel 第 4 代酷睿、AMD Ryzen 及以后）
 - HDR 捕获需要 HDR 显示器，SDR 屏幕自动走 8bit 路径
 
 ## 架构
 
-单 crate，按职责分模块：
+单 crate。Rust 负责全部业务逻辑，系统接口集中在一层薄的 C++ 里：
 
 ```text
-crates/zshot/src/
-├── capture/      WGC 优先、DXGI DuplicateOutput1 兜底的屏幕捕获
-├── overlay/      GPUI 冻结覆盖层：框选、标注、工具栏、放大镜
-├── settings/     设置窗口（GPUI）
-├── platform/     托盘、全局热键、Win32 杂项
-├── ocr/          PP-OCRv6 推理，60 秒空闲自动卸载
-├── codec/        PNG 编码、剪贴板
-├── translate.rs  WinHTTP 直连 OpenAI 兼容接口
-├── update.rs     GitHub Releases 更新检查
-└── pin.rs / longcapture.rs / hdr.rs / exclusive.rs / perf.rs …
+crates/zshot/
+├── native/            C++：屏幕捕获、窗口与绘制、托盘与热键、WinHTTP、ONNX Runtime 桥接
+└── src/
+    ├── app.rs         常驻主循环
+    ├── overlay.rs     冻结覆盖层：框选、标注、工具栏、放大镜
+    ├── pin.rs         贴图：拖动、拼接、标注
+    ├── settings.rs    设置窗口
+    ├── editor/        标注文档、栅格化、工具栏布局、长截图拼接
+    ├── ocr/           PP-OCRv6 推理，60 秒空闲自动卸载
+    ├── worker.rs      后台线程：取字、翻译、检查更新
+    ├── capture.rs / render.rs / platform.rs / net.rs   native/ 的安全封装
+    └── png_codec.rs / config.rs / hotkey.rs / translate.rs / update.rs …
 ```
-
-UI 用 vendored GPUI 0.2.2（`third_party/gpui`），本地补丁是 `patches/gpui-0.2.2-zshot-overlay.patch`，升级 GPUI 前必读 `patches/README.md`。
 
 | 层 | 技术 |
 | --- | --- |
-| UI | GPUI 0.2.2（vendored） |
-| 图形 | D3D11 + DirectComposition + Direct2D |
-| 捕获 | Windows.Graphics.Capture / DXGI Output Duplication |
-| 编码 | png crate（PNG） |
-| OCR | oar-ocr（ONNX Runtime）+ PP-OCRv6 Small / Tiny |
+| UI | Win32 + DirectComposition + Direct2D + DirectWrite |
+| 捕获 | DXGI Desktop Duplication，Windows.Graphics.Capture 兜底 |
+| 编码 | 多线程 PNG 编码（AVX2） |
+| OCR | ONNX Runtime 1.18.1（首次取字时才加载）+ PP-OCRv6 Small / Tiny |
 | 网络 | WinHTTP（翻译、更新检查） |
 | 密钥 | Windows 凭据管理器 |
 
@@ -165,31 +165,31 @@ UI 用 vendored GPUI 0.2.2（`third_party/gpui`），本地补丁是 `patches/gp
 
 ### 前置要求
 
-- Rust 1.98.1（MSVC 工具链）。版本由 `rust-toolchain.toml` 锁定，rustup 会自动选用；较新的 1.100.1 目前编译不过 `ort-sys`
+- Rust 1.98.1（MSVC 工具链）。版本由 `rust-toolchain.toml` 锁定，rustup 会自动选用
+- Visual Studio Build Tools 的 C++ 工具集
 - Windows 10/11 SDK
 
 ### 步骤
 
 ```bash
 cargo build --release    # 产出 target/release/Zshot.exe
+powershell -ExecutionPolicy Bypass -File installer\stage.ps1 dist\Zshot   # 收集成可直接运行的目录
 cargo test --workspace   # 单元测试
 cargo clippy --workspace --all-targets --locked -- -D warnings   # CI 同款检查
 ```
 
-OCR 模型已入库（`models/v6/`），发布包会把它们放在 exe 旁边的 `models\v6\`。本地直接跑 `target\` 里的构建时，用 `ZSHOT_MODELS` 环境变量指向模型目录：
-
-```text
-set ZSHOT_MODELS=F:\own\Zshot-rust\models\v6
-```
+程序在 exe 旁边找 `onnxruntime.dll` 和 `models\v6\`。模型已入库；`onnxruntime.dll` 由 `installer\onnxruntime.ps1` 从微软官方发布包下载并校验。直接跑 `target\` 里的构建时没有它们，截图和标注不受影响，但取字不可用。
 
 ### 调试与性能 flags
 
 | Flag | 作用 |
 | --- | --- |
-| `--once-capture [path]` | 抓当前显示器存 PNG 后退出 |
-| `--self-test` | 初始化托盘与热键，打印结果后退出 |
-| `--bench-overlay --mode first\|warm --n N` | 覆盖层 T2→T7 延迟采样 |
-| `--stress-overlay N` | 覆盖层反复显隐，采样工作集内存 |
+| `--self-test` | 检查热键、托盘、捕获、渲染与 OCR 后退出 |
+| `--once-capture [path] [--copy]` | 抓取所有显示器存 PNG 后退出 |
+| `--ocr-check <png> [--fast]` | 识别图片里的文字 |
+| `--bench-once --n N` | 截图、回读与 PNG 编码耗时 |
+| `--bench-overlay --mode first\|warm --n N` | 从热键到覆盖层首帧的延迟 |
+| `--stress-overlay N` | 覆盖层反复开关，采样内存 |
 
 设置存 `%LOCALAPPDATA%\Zshot\settings.json`（每个键都可缺省），运行日志在同目录 `logs\`。
 
@@ -216,8 +216,6 @@ PP-OCRv6 Small 覆盖中日英与拉丁语系；快速模式的 Tiny 不含日�
 ## 致谢
 
 - [Starshot](https://github.com/loliri/Starshot) — Zshot 最初的底座，作者 [@loliri](https://github.com/loliri)（MIT）
-- [GPUI](https://github.com/zed-industries/zed) — Zed 编辑器的 GPU 加速 UI 框架
-- [oar-ocr](https://github.com/GreatV/oar-ocr) — Rust OCR 推理封装
 - [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) — PP-OCRv6 模型（Apache-2.0）
 - [ONNX Runtime](https://github.com/microsoft/onnxruntime)（MIT）
 

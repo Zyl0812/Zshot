@@ -1,6 +1,4 @@
-# Pinned: ort-sys 2.0.0-rc.13 (pulled in by oar-ocr) looks for cargo's old target
-# directory layout and its build script panics with Rust 1.100.1. Unpin once
-# oar-ocr moves to a fixed ort. CI names the same version in .github/workflows.
+# CI names the same version in .github/workflows.
 [toolchain]
 channel = "1.98.1"
 components = ["clippy", "rustfmt"]

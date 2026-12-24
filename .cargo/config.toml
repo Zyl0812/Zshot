@@ -1,0 +1,3 @@
+[target.x86_64-pc-windows-msvc]
+# x86-64-v3 (AVX2): the PNG and OCR hot loops rely on it. Static CRT: a clean Windows has no VCRUNTIME140.dll.
+rustflags = ["-C", "target-cpu=x86-64-v3", "-C", "target-feature=+crt-static"]

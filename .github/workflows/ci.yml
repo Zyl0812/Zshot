@@ -9,5 +9,6 @@ jobs:
         with:
           components: clippy
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: installer/onnxruntime.ps1 # for the OCR test
       - run: cargo test --workspace --locked
       - run: cargo build --release --locked

@@ -1,17 +1,19 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = ["crates/zshot"]
 
 [workspace.package]
-edition = "2021"
-license = "MIT"
 version = "0.3.0"
+edition = "2024"
+license = "MIT"
 
 [profile.release]
+opt-level = "z"
 lto = true
 codegen-units = 1
-strip = true
 panic = "abort"
+strip = true
 
-[patch.crates-io]
-gpui = { path = "third_party/gpui" }
+# The pixel loops are far too slow unoptimised to run the tests on.
+[profile.dev]
+opt-level = 1

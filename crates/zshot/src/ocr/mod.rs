@@ -1,248 +1,313 @@
-//! Local PP-OCRv6 recognition. Screenshots never leave the machine.
+//! Offline text recognition with PP-OCRv6.
 
-pub mod reading_order;
+mod detect;
+mod reading_order;
+mod recognize;
+mod resize;
+mod runtime;
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use image::RgbImage;
-use oar_ocr::domain::tasks::TextDetectionConfig;
-use oar_ocr::oarocr::{OAROCRBuilder, OAROCR};
-
 use crate::error::{Error, Result};
+use crate::image::Image;
+use detect::TextMap;
 use reading_order::Block;
+use recognize::Dictionary;
+use runtime::{Runtime, Session};
 
-/// One detection + recognition pair and the dictionary it was trained with.
-#[derive(Debug, PartialEq, Eq)]
-struct ModelSet {
-    label: &'static str,
-    det: &'static str,
-    rec: &'static str,
-    dict: &'static str,
-}
-
-const SMALL: ModelSet = ModelSet {
-    label: "PP-OCRv6 Small",
-    det: "PP-OCRv6_det_small.onnx",
-    rec: "PP-OCRv6_rec_small.onnx",
-    dict: "ppocrv6_dict.txt",
-};
-
-/// 3-4x faster on the CPU, but its dictionary is a third the size: no kana at
-/// all and many traditional characters missing. Hence opt-in. The file names
-/// must keep "tiny": oar-ocr picks its recognition batch size by it.
-const TINY: ModelSet = ModelSet {
-    label: "PP-OCRv6 Tiny",
-    det: "PP-OCRv6_det_tiny.onnx",
-    rec: "PP-OCRv6_rec_tiny.onnx",
-    dict: "ppocrv6_tiny_dict.txt",
-};
-
-impl ModelSet {
-    fn missing_file(&self, dir: &Path) -> Option<PathBuf> {
-        [self.det, self.rec, self.dict]
-            .iter()
-            .map(|f| dir.join(f))
-            .find(|p| !p.is_file())
-    }
-}
-
-/// Fast mode only holds when its files are there: `modelsDir` may point at a
-/// folder from before they shipped, and slow OCR beats none.
-fn pick_models(fast: bool, dir: &Path) -> &'static ModelSet {
-    if fast && TINY.missing_file(dir).is_none() {
-        &TINY
-    } else {
-        &SMALL
-    }
-}
-
-/// Loading the models costs 60-160 ms, so the session is worth keeping between
-/// clicks — but a tray-resident app must not sit on an ORT arena forever.
+/// The models take over 100 MB while loaded and are dropped again after this long.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
-struct Engine {
-    ocr: OAROCR,
-    models: &'static ModelSet,
+/// A pair of models and the dictionary they were trained with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Model {
+    Small,
+    /// About three times faster, but without Japanese.
+    Tiny,
+}
+
+impl Model {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Small => "PP-OCRv6 Small",
+            Self::Tiny => "PP-OCRv6 Tiny",
+        }
+    }
+
+    /// Detection model, recognition model, dictionary.
+    fn files(self) -> [&'static str; 3] {
+        match self {
+            Self::Small => [
+                "PP-OCRv6_det_small.onnx",
+                "PP-OCRv6_rec_small.onnx",
+                "ppocrv6_dict.txt",
+            ],
+            Self::Tiny => [
+                "PP-OCRv6_det_tiny.onnx",
+                "PP-OCRv6_rec_tiny.onnx",
+                "ppocrv6_tiny_dict.txt",
+            ],
+        }
+    }
+
+    fn missing_file(self, dir: &Path) -> Option<PathBuf> {
+        self.files()
+            .map(|file| dir.join(file))
+            .into_iter()
+            .find(|file| !file.exists())
+    }
+
+    /// The tiny model is only used if it was asked for and is there.
+    fn pick(fast: bool, dir: &Path) -> Self {
+        if fast && Self::Tiny.missing_file(dir).is_none() {
+            Self::Tiny
+        } else {
+            Self::Small
+        }
+    }
+
+    /// The model that would be used, or `None` if its files are missing.
+    pub fn available(fast: bool, dir: &Path) -> Option<Self> {
+        let model = Self::pick(fast, dir);
+        model.missing_file(dir).is_none().then_some(model)
+    }
+
+    /// The big model gets no faster with larger batches, only hungrier.
+    fn batch_size(self) -> usize {
+        match self {
+            Self::Small => 4,
+            Self::Tiny => 16,
+        }
+    }
+}
+
+/// The configured model folder, or `models\v6` next to the program.
+pub fn models_dir(configured: Option<&Path>) -> PathBuf {
+    match configured {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
+        _ => exe_dir().join("models").join("v6"),
+    }
+}
+
+fn exe_dir() -> PathBuf {
+    let exe = std::env::current_exe().unwrap_or_default();
+    exe.parent().map(Path::to_path_buf).unwrap_or_default()
+}
+
+struct Loaded {
+    model: Model,
+    dir: PathBuf,
+    detector: Session,
+    recognizer: Session,
+    dictionary: Dictionary,
+}
+
+impl Loaded {
+    fn open(model: Model, dir: &Path, dll: &Path) -> Result<Self> {
+        if let Some(file) = model.missing_file(dir) {
+            return Err(Error::new(format!("缺少 OCR 模型文件：{}", file.display())));
+        }
+        let [detector, recognizer, dictionary] = model.files().map(|file| dir.join(file));
+        let runtime = Runtime::load(dll)?;
+        Ok(Self {
+            model,
+            dir: dir.to_path_buf(),
+            detector: Session::open(&runtime, &detector)?,
+            recognizer: Session::open(&runtime, &recognizer)?,
+            dictionary: Dictionary::parse(&std::fs::read_to_string(dictionary)?),
+        })
+    }
+
+    fn recognize(&self, image: &Image) -> Result<String> {
+        let mut map = Vec::new();
+        let (height, width) = self.detector.run_map(&detect::prepare(image), &mut map)?;
+        let map = TextMap {
+            data: &map[..height * width],
+            width,
+            height,
+        };
+        let mut quads = map.boxes(image.width, image.height);
+        quads.sort_by(|a, b| recognize::aspect(a).total_cmp(&recognize::aspect(b)));
+
+        let mut blocks = Vec::with_capacity(quads.len());
+        for batch in quads.chunks(self.model.batch_size()) {
+            let lines = self
+                .recognizer
+                .run_argmax(&recognize::prepare(image, batch))?;
+            for (quad, classes) in batch.iter().zip(lines) {
+                let ys = quad.map(|p| p.y);
+                let top = ys.into_iter().fold(f32::INFINITY, f32::min);
+                let bottom = ys.into_iter().fold(f32::NEG_INFINITY, f32::max);
+                blocks.push(Block {
+                    text: self.dictionary.decode(&classes),
+                    center_x: quad.iter().map(|p| p.x).sum::<f32>() / 4.0,
+                    center_y: ys.iter().sum::<f32>() / 4.0,
+                    height: bottom - top,
+                });
+            }
+        }
+        blocks.retain(|block| !block.text.trim().is_empty());
+        Ok(reading_order::to_plain_text(blocks))
+    }
+}
+
+/// Loads the models on first use and forgets them when they are idle.
+pub struct Engine {
+    dll: PathBuf,
+    loaded: Option<Loaded>,
     last_used: Instant,
 }
 
-static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
+impl Default for Engine {
+    fn default() -> Self {
+        Self::with_dll(exe_dir().join("onnxruntime.dll"))
+    }
+}
 
-/// Blocking, from tens of milliseconds to about a second depending on how much
-/// text there is. Call it off the UI thread.
-pub fn recognize(bgra: &[u8], w: u32, h: u32, stride: u32) -> Result<String> {
-    let image = to_rgb(bgra, w, h, stride)?;
-
-    let dir = models_dir()?;
-    let models = pick_models(crate::config::get().ocr.fast, &dir);
-    let mut guard = lock();
-    // Also when the fast-mode setting changed since the last recognition.
-    if guard.as_ref().is_none_or(|e| e.models != models) {
-        *guard = Some(Engine {
-            ocr: build(models, &dir)?,
-            models,
+impl Engine {
+    pub fn with_dll(dll: PathBuf) -> Self {
+        Self {
+            dll,
+            loaded: None,
             last_used: Instant::now(),
-        });
+        }
     }
-    let engine = guard.as_mut().expect("just populated");
-    let result = engine.ocr.predict(vec![image]);
-    engine.last_used = Instant::now();
-    drop(guard);
-    schedule_idle_drop();
 
-    let pages = result.map_err(|e| Error::new(format!("OCR failed: {e}")))?;
-    let blocks: Vec<Block> = pages
-        .into_iter()
-        .flat_map(|page| page.text_regions)
-        .filter_map(|region| {
-            Some(Block {
-                text: region.text?.to_string(),
-                poly: region
-                    .bounding_box
-                    .points
-                    .iter()
-                    .map(|p| (p.x as f64, p.y as f64))
-                    .collect(),
-            })
-        })
-        .collect();
-    Ok(reading_order::to_plain_text(&blocks))
-}
-
-/// What the settings page reports as the active engine. There is no fallback
-/// recognizer in this build, so `None` -- files missing -- means OCR is off.
-pub fn active_engine() -> Option<&'static str> {
-    let dir = models_dir().ok()?;
-    let models = pick_models(crate::config::get().ocr.fast, &dir);
-    models.missing_file(&dir).is_none().then_some(models.label)
-}
-
-/// A panic while holding the lock must not disable OCR for the rest of the
-/// session — the session behind it is still usable.
-fn lock() -> std::sync::MutexGuard<'static, Option<Engine>> {
-    ENGINE.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn build(models: &ModelSet, dir: &Path) -> Result<OAROCR> {
-    if let Some(file) = models.missing_file(dir) {
-        return Err(Error::new(format!("OCR model missing: {}", file.display())));
-    }
-    OAROCRBuilder::new(
-        dir.join(models.det).to_string_lossy().into_owned(),
-        dir.join(models.rec).to_string_lossy().into_owned(),
-        dir.join(models.dict).to_string_lossy().into_owned(),
-    )
-    // PaddleOCR's own PP-OCRv6 defaults; they hold up on screen text.
-    .text_detection_config(TextDetectionConfig {
-        score_threshold: 0.2,
-        box_threshold: 0.45,
-        unclip_ratio: 1.4,
-        max_candidates: 3000,
-        ..Default::default()
-    })
-    .build()
-    .map_err(|e| Error::new(format!("OCR init failed: {e}")))
-}
-
-/// `settings.json` wins, then `ZSHOT_MODELS`, then the install layout the C#
-/// build already uses, then the in-repo copy a `cargo run` build sits beside.
-fn models_dir() -> Result<PathBuf> {
-    if let Some(dir) = crate::config::get().ocr.models_dir {
-        return Ok(dir);
-    }
-    if let Some(dir) = std::env::var_os("ZSHOT_MODELS") {
-        return Ok(PathBuf::from(dir));
-    }
-    let exe = std::env::current_exe()?;
-    let base = exe
-        .parent()
-        .ok_or_else(|| Error::new("executable has no parent directory"))?;
-    let shipped = base.join("models").join("v6");
-    if shipped.is_dir() {
-        return Ok(shipped);
-    }
-    // ponytail: a `cargo run` build sits in `target\`, where the packaged
-    // `models\v6` is not. The repo copy is the same files, so fall back
-    // to it rather than making every developer set ZSHOT_MODELS.
-    Ok(PathBuf::from(REPO_MODELS))
-}
-
-/// The in-repo copy, resolved at compile time. Absent on a user machine, which
-/// is why the directory next to the exe is checked first.
-const REPO_MODELS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../models/v6");
-
-fn schedule_idle_drop() {
-    // ponytail: one detached timer per recognition. Nobody clicks OCR fast
-    // enough for the thread churn to show up; a shared timer if that changes.
-    std::thread::spawn(|| {
-        std::thread::sleep(IDLE_TIMEOUT);
-        let mut guard = lock();
-        if guard
-            .as_ref()
-            .is_some_and(|e| e.last_used.elapsed() >= IDLE_TIMEOUT)
+    /// Takes from tens of milliseconds up to a second.
+    pub fn recognize(&mut self, image: &Image, dir: &Path, fast: bool) -> Result<String> {
+        if image.pixels().len() != image.width as usize * image.height as usize
+            || image.bgra.is_empty()
         {
-            *guard = None;
+            return Err(Error::new("无效的截图区域"));
         }
-    });
-}
+        let model = Model::pick(fast, dir);
+        // Free the old models before loading others.
+        self.loaded
+            .take_if(|loaded| loaded.model != model || loaded.dir != dir);
+        let loaded = match &mut self.loaded {
+            Some(loaded) => loaded,
+            none => none.insert(Loaded::open(model, dir, &self.dll)?),
+        };
+        let text = loaded.recognize(image);
+        self.last_used = Instant::now();
+        text
+    }
 
-fn to_rgb(bgra: &[u8], w: u32, h: u32, stride: u32) -> Result<RgbImage> {
-    if w == 0 || h == 0 {
-        return Err(Error::new("OCR input bitmap is invalid"));
+    /// How long until the models should be dropped; `None` if none are loaded.
+    pub fn idle_time_left(&self) -> Option<Duration> {
+        self.loaded
+            .as_ref()
+            .map(|_| IDLE_TIMEOUT.saturating_sub(self.last_used.elapsed()))
     }
-    let need = (h - 1) as usize * stride as usize + w as usize * 4;
-    if bgra.len() < need {
-        return Err(Error::new("OCR input bitmap is invalid"));
+
+    pub fn unload(&mut self) {
+        self.loaded = None;
     }
-    let mut buf = Vec::with_capacity(w as usize * h as usize * 3);
-    for y in 0..h as usize {
-        let row = &bgra[y * stride as usize..];
-        for x in 0..w as usize {
-            let p = &row[x * 4..];
-            buf.extend_from_slice(&[p[2], p[1], p[0]]);
-        }
-    }
-    RgbImage::from_raw(w, h, buf).ok_or_else(|| Error::new("OCR input bitmap is invalid"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn to_rgb_drops_alpha_and_honours_stride() {
-        // 2x2 BGRA with 4 bytes of row padding.
-        let stride = 2 * 4 + 4;
-        let mut bgra = vec![0u8; stride * 2];
-        for (i, px) in [[10, 20, 30], [40, 50, 60], [70, 80, 90], [100, 110, 120]]
-            .iter()
-            .enumerate()
-        {
-            let at = (i / 2) * stride + (i % 2) * 4;
-            bgra[at..at + 4].copy_from_slice(&[px[0], px[1], px[2], 255]);
+    fn workspace() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    /// 5 x 7 pixel letters, one byte per row.
+    const FONT: [(char, [u8; 7]); 13] = [
+        ('A', [14, 17, 17, 31, 17, 17, 17]),
+        ('E', [31, 16, 16, 30, 16, 16, 31]),
+        ('F', [31, 16, 16, 30, 16, 16, 16]),
+        ('I', [14, 4, 4, 4, 4, 4, 14]),
+        ('S', [15, 16, 16, 14, 1, 1, 30]),
+        ('T', [31, 4, 4, 4, 4, 4, 4]),
+        ('0', [14, 17, 19, 21, 25, 17, 14]),
+        ('1', [4, 12, 4, 4, 4, 4, 14]),
+        ('2', [14, 17, 1, 6, 8, 16, 31]),
+        ('3', [30, 1, 1, 14, 1, 1, 30]),
+        ('4', [2, 6, 10, 18, 31, 2, 2]),
+        ('5', [31, 16, 30, 1, 1, 17, 14]),
+        ('6', [14, 16, 30, 17, 17, 17, 14]),
+    ];
+
+    fn write(image: &mut Image, text: &str, left: usize, top: usize) {
+        const SCALE: usize = 5;
+        let width = image.width as usize;
+        for (i, letter) in text.chars().enumerate() {
+            let Some((_, rows)) = FONT.iter().find(|glyph| glyph.0 == letter) else {
+                continue;
+            };
+            for y in 0..7 * SCALE {
+                for x in 0..5 * SCALE {
+                    if rows[y / SCALE] & (16 >> (x / SCALE)) != 0 {
+                        let at = (top + y) * width + left + i * 6 * SCALE + x;
+                        image.pixels_mut()[at] = [20, 20, 20, 255];
+                    }
+                }
+            }
         }
-        let img = to_rgb(&bgra, 2, 2, stride as u32).expect("valid bitmap");
-        assert_eq!(img.get_pixel(0, 0).0, [30, 20, 10]);
-        assert_eq!(img.get_pixel(1, 0).0, [60, 50, 40]);
-        assert_eq!(img.get_pixel(0, 1).0, [90, 80, 70]);
-        assert_eq!(img.get_pixel(1, 1).0, [120, 110, 100]);
-    }
-
-    /// Both sets ship in the repo, and `release.yml` copies that folder whole.
-    #[test]
-    fn fast_mode_picks_tiny_only_when_its_files_exist() {
-        let repo = Path::new(REPO_MODELS);
-        assert_eq!(SMALL.missing_file(repo), None);
-        assert_eq!(*pick_models(true, repo), TINY);
-        assert_eq!(*pick_models(false, repo), SMALL);
-        assert_eq!(*pick_models(true, Path::new("no-such-dir")), SMALL);
     }
 
     #[test]
-    fn to_rgb_rejects_short_buffers() {
-        assert!(to_rgb(&[0; 4], 2, 2, 8).is_err());
-        assert!(to_rgb(&[], 0, 0, 0).is_err());
+    fn missing_models_fall_back_and_are_reported() {
+        let dir = workspace().join("models/v6");
+        assert_eq!(Model::available(true, &dir), Some(Model::Tiny));
+        assert_eq!(Model::available(false, &dir), Some(Model::Small));
+        let nowhere = Path::new("no_such_dir");
+        assert_eq!(Model::pick(true, nowhere), Model::Small);
+        assert_eq!(Model::available(true, nowhere), None);
+        assert_eq!(models_dir(Some(nowhere)), nowhere);
+
+        let image = Image {
+            bgra: vec![255; 4],
+            width: 1,
+            height: 1,
+        };
+        let error = Engine::default()
+            .recognize(&image, nowhere, true)
+            .unwrap_err();
+        assert!(error.to_string().contains("det_small.onnx"), "{error}");
+        let empty = Image::default();
+        assert!(Engine::default().recognize(&empty, nowhere, true).is_err());
+    }
+
+    /// Needs `dist/onnxruntime.dll`, which is not part of the repository.
+    #[test]
+    fn both_models_read_rendered_text() {
+        let dll = workspace().join("dist/onnxruntime.dll");
+        if !dll.exists() {
+            eprintln!("skipped: {} is missing", dll.display());
+            return;
+        }
+        let mut image = Image {
+            bgra: vec![255; 640 * 240 * 4],
+            width: 640,
+            height: 240,
+        };
+        write(&mut image, "FAST AI 2026", 40, 40);
+        write(&mut image, "TEST 12345", 40, 130);
+
+        let dir = workspace().join("models/v6");
+        let mut engine = Engine::with_dll(dll);
+        for fast in [true, false] {
+            for _ in 0..2 {
+                let start = Instant::now();
+                let text = engine.recognize(&image, &dir, fast).unwrap();
+                eprintln!("fast={fast} {:?}: {text:?}", start.elapsed());
+                let lines: Vec<&str> = text.lines().collect();
+                assert_eq!(lines.len(), 2, "{text:?}");
+                for (line, words) in lines.iter().zip([["FAST", "2026"], ["TEST", "12345"]]) {
+                    assert!(words.iter().all(|word| line.contains(word)), "{text:?}");
+                }
+            }
+        }
+        assert!(
+            engine
+                .idle_time_left()
+                .is_some_and(|left| left > Duration::from_secs(50))
+        );
+        engine.unload();
+        assert_eq!(engine.idle_time_left(), None);
     }
 }

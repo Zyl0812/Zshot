@@ -1,7 +1,10 @@
 use std::fmt;
 
-#[derive(Debug)]
-pub struct Error(pub String);
+/// A failure with a message that is ready to log or show to the user.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Error(String);
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 impl Error {
     pub fn new(msg: impl Into<String>) -> Self {
@@ -17,28 +20,8 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-impl From<windows::core::Error> for Error {
-    fn from(e: windows::core::Error) -> Self {
-        Self(e.to_string())
-    }
-}
-
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
         Self(e.to_string())
     }
 }
-
-impl From<String> for Error {
-    fn from(s: String) -> Self {
-        Self(s)
-    }
-}
-
-impl From<&str> for Error {
-    fn from(s: &str) -> Self {
-        Self(s.to_string())
-    }
-}
-
-pub type Result<T> = std::result::Result<T, Error>;
