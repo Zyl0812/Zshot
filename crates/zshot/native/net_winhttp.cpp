@@ -222,17 +222,28 @@ static bool activate_password_vault(ComPtr<IZshotPasswordVault> &vault_out) {
     return SUCCEEDED(hr) && vault_out.p != nullptr;
 }
 
-} // namespace
+struct ResponseBuffer {
+    uint8_t *data;
+    size_t cap;
+    size_t len;
+};
 
-extern "C" {
+static int32_t fill_buffer(void *context, const uint8_t *data, size_t len) {
+    auto *buffer = static_cast<ResponseBuffer *>(context);
+    size_t rem = buffer->cap - buffer->len;
+    size_t n = (len < rem) ? len : rem;
+    if (n > 0) memcpy(buffer->data + buffer->len, data, n);
+    buffer->len += n;
+    return n == len;
+}
 
-int32_t zshot_net_http_request(
+static int32_t perform_request(
     uint32_t method,
     const uint8_t *url_utf8, size_t url_len,
     const uint8_t *headers_utf8, size_t headers_len,
     const uint8_t *body_utf8, size_t body_len,
     uint32_t timeout_ms,
-    uint8_t *resp_out, size_t resp_cap,
+    ZshotHttpSink sink, void *context,
     ZshotHttpResult *out_res
 ) {
     if (out_res) {
@@ -384,37 +395,23 @@ int32_t zshot_net_http_request(
 
     size_t total = 0;
     bool truncated = false;
+    HeapBuf<uint8_t> chunk;
+    if (!chunk.alloc(64 * 1024)) {
+        if (out_res) out_res->win32_error = ERROR_OUTOFMEMORY;
+        return 0;
+    }
     for (;;) {
-        DWORD avail = 0;
-        if (!WinHttpQueryDataAvailable(hRequest.h, &avail)) {
+        DWORD got = 0;
+        if (!WinHttpReadData(hRequest.h, chunk.ptr, static_cast<DWORD>(chunk.len), &got)) {
             if (out_res) out_res->win32_error = GetLastError();
             return 0;
         }
-        if (avail == 0) break;
-
-        while (avail > 0) {
-            if (!resp_out || total >= resp_cap) {
-                truncated = true;
-                break;
-            }
-            size_t rem = resp_cap - total;
-            DWORD want = avail;
-            if (static_cast<size_t>(want) > rem) {
-                want = static_cast<DWORD>(rem);
-            }
-            DWORD got = 0;
-            if (!WinHttpReadData(hRequest.h, resp_out + total, want, &got)) {
-                if (out_res) out_res->win32_error = GetLastError();
-                return 0;
-            }
-            if (got == 0) {
-                avail = 0;
-                break;
-            }
-            total += got;
-            avail -= got;
+        if (got == 0) break;
+        total += got;
+        if (!sink(context, chunk.ptr, got)) {
+            truncated = true;
+            break;
         }
-        if (truncated) break;
     }
 
     if (out_res) {
@@ -424,6 +421,39 @@ int32_t zshot_net_http_request(
         out_res->truncated = truncated ? 1u : 0u;
     }
     return 1;
+}
+
+} // namespace
+
+extern "C" {
+
+int32_t zshot_net_http_request(
+    uint32_t method,
+    const uint8_t *url_utf8, size_t url_len,
+    const uint8_t *headers_utf8, size_t headers_len,
+    const uint8_t *body_utf8, size_t body_len,
+    uint32_t timeout_ms,
+    uint8_t *resp_out, size_t resp_cap,
+    ZshotHttpResult *out_res
+) {
+    ResponseBuffer buffer{ resp_out, resp_out ? resp_cap : 0, 0 };
+    int32_t received = perform_request(
+        method, url_utf8, url_len, headers_utf8, headers_len, body_utf8, body_len, timeout_ms,
+        fill_buffer, &buffer, out_res
+    );
+    if (received && out_res) out_res->body_len = buffer.len;
+    return received;
+}
+
+int32_t zshot_net_http_download(
+    const uint8_t *url_utf8, size_t url_len,
+    uint32_t timeout_ms,
+    ZshotHttpSink sink, void *context,
+    ZshotHttpResult *out_res
+) {
+    return perform_request(
+        ZSHOT_HTTP_GET, url_utf8, url_len, nullptr, 0, nullptr, 0, timeout_ms, sink, context, out_res
+    );
 }
 
 int64_t zshot_net_vault_get(

@@ -112,7 +112,8 @@ uint64_t zshot_plat_host_create(void); // returns opaque host handle (owns hidde
 void     zshot_plat_host_destroy(uint64_t host);
 uint64_t zshot_plat_host_hwnd(uint64_t host);
 
-// Installs WH_KEYBOARD_LL (and RegisterHotKey fallback); returns 1 if LL hook active, 2 if fallback only, 0 on failure
+// Installs WH_KEYBOARD_LL (and RegisterHotKey fallback). Returns -1 if the LL hook is active; else the hotkeys that
+// RegisterHotKey got, as bits: 1 region, 2 copy only, 4 fullscreen. hook_update returns the same.
 int32_t  zshot_plat_hook_install(uint64_t host, const ZshotHotkeyBindingsC *bindings);
 void     zshot_plat_hook_uninstall(uint64_t host);
 int32_t  zshot_plat_hook_update(uint64_t host, const ZshotHotkeyBindingsC *bindings);
@@ -133,6 +134,12 @@ void     zshot_plat_tray_update_hints(
     const uint8_t *full_hint, size_t full_hint_len
 );
 void     zshot_plat_tray_destroy(uint64_t host);
+// Shows a warning next to the tray icon. Returns 0 if there is no icon or Windows refused.
+int32_t  zshot_plat_tray_notify(
+    uint64_t host,
+    const uint8_t *title_utf8, size_t title_len,
+    const uint8_t *text_utf8, size_t text_len
+);
 
 // Non-blocking or blocking event pump on UI thread; returns count of events written to `out`
 uint64_t zshot_plat_poll_events(uint64_t host, uint32_t wait_ms, ZshotPlatEvent *out, size_t cap);
@@ -155,7 +162,7 @@ uint64_t    zshot_plat_enum_snap_windows(uint64_t exclude_hwnd, ZshotSnapWindow 
 void        zshot_plat_focus_window_under(int32_t sx, int32_t sy, uint64_t exclude_hwnd);
 
 // System / Settings integration
-int32_t  zshot_plat_autostart_get(void); // 1 enabled, 0 disabled
+int32_t  zshot_plat_autostart_get(void); // 1 enabled, 0 disabled, 2 switched off in Task Manager or Windows Settings
 int32_t  zshot_plat_autostart_set(int32_t enabled);
 // Writes UTF-8 path into out, returns length written (0 on error)
 uint64_t zshot_plat_get_known_folder(uint32_t kind, uint8_t *out, size_t cap);

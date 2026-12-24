@@ -463,20 +463,21 @@ static void uninstall_ll_hooks_locked() {
     }
 }
 
-static bool register_fallback_hotkeys(HWND hwnd, const ZshotHotkeyBindingsC &b) {
-    if (!hwnd) return false;
+// Returns the registered hotkeys as bits: 1 region, 2 copy only, 4 fullscreen.
+static int32_t register_fallback_hotkeys(HWND hwnd, const ZshotHotkeyBindingsC &b) {
+    if (!hwnd) return 0;
     UnregisterHotKey(hwnd, 1);
     UnregisterHotKey(hwnd, 2);
     UnregisterHotKey(hwnd, 3);
-    int ok = 0;
+    int32_t registered = 0;
     auto reg = [&](int id, const ZshotHotkeySpec &s) {
         uint32_t vk = s.vk ? s.vk : kVkSnapshot;
-        if (RegisterHotKey(hwnd, id, MOD_NOREPEAT | s.modifiers, vk)) ok++;
+        if (RegisterHotKey(hwnd, id, MOD_NOREPEAT | s.modifiers, vk)) registered |= 1 << (id - 1);
     };
     reg(1, b.region);
     reg(2, b.copy_only);
     reg(3, b.fullscreen);
-    return ok > 0;
+    return registered;
 }
 
 static bool real_window_rect(HWND hwnd, RECT *out_rc) {
@@ -682,11 +683,9 @@ int32_t zshot_plat_hook_install(uint64_t host, const ZshotHotkeyBindingsC *bindi
     bool ll_ok = (g_action_hook != nullptr);
     ReleaseSRWLockExclusive(&g_hook_mu);
 
-    bool fb_ok = register_fallback_hotkeys(h->hwnd, *bindings);
-    h->fallback_registered = fb_ok;
-    if (ll_ok) return 1;
-    if (fb_ok) return 2;
-    return 0;
+    int32_t registered = register_fallback_hotkeys(h->hwnd, *bindings);
+    h->fallback_registered = (registered != 0);
+    return ll_ok ? -1 : registered;
 }
 
 void zshot_plat_hook_uninstall(uint64_t host) {
@@ -719,9 +718,9 @@ int32_t zshot_plat_hook_update(uint64_t host, const ZshotHotkeyBindingsC *bindin
     bool ll_ok = (g_action_hook != nullptr || g_record_hook != nullptr);
     ReleaseSRWLockExclusive(&g_hook_mu);
 
-    bool fb_ok = register_fallback_hotkeys(h->hwnd, *bindings);
-    h->fallback_registered = fb_ok;
-    return ll_ok ? 1 : (fb_ok ? 2 : 0);
+    int32_t registered = register_fallback_hotkeys(h->hwnd, *bindings);
+    h->fallback_registered = (registered != 0);
+    return ll_ok ? -1 : registered;
 }
 
 int32_t zshot_plat_hook_start_record(uint64_t host) {
@@ -748,7 +747,7 @@ int32_t zshot_plat_hook_start_record(uint64_t host) {
     ReleaseSRWLockExclusive(&g_hook_mu);
 
     if (!ok && h->fallback_suspended && h->hwnd) {
-        h->fallback_registered = register_fallback_hotkeys(h->hwnd, h->bindings);
+        h->fallback_registered = register_fallback_hotkeys(h->hwnd, h->bindings) != 0;
         h->fallback_suspended = false;
     }
     return ok ? 1 : 0;
@@ -768,7 +767,7 @@ void zshot_plat_hook_stop_record(uint64_t host) {
     ReleaseSRWLockExclusive(&g_hook_mu);
 
     if (h->fallback_suspended && h->hwnd) {
-        h->fallback_registered = register_fallback_hotkeys(h->hwnd, h->bindings);
+        h->fallback_registered = register_fallback_hotkeys(h->hwnd, h->bindings) != 0;
         h->fallback_suspended = false;
     }
 }
@@ -803,6 +802,30 @@ void zshot_plat_tray_update_hints(
 void zshot_plat_tray_destroy(uint64_t host) {
     if (!host) return;
     remove_tray_icon_internal(reinterpret_cast<PlatHost *>(host));
+}
+
+int32_t zshot_plat_tray_notify(
+    uint64_t host,
+    const uint8_t *title_utf8, size_t title_len,
+    const uint8_t *text_utf8, size_t text_len
+) {
+    if (!host) return 0;
+    auto *h = reinterpret_cast<PlatHost *>(host);
+    if (!h->tray_added) return 0;
+    // Converted in full first, because utf8_to_wide returns nothing if the buffer is too small.
+    wchar_t title[256]{};
+    wchar_t text[4096]{};
+    utf8_to_wide(title_utf8, title_len, title, 256);
+    utf8_to_wide(text_utf8, text_len, text, 4096);
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = h->hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_WARNING;
+    wcsncpy_s(nid.szInfoTitle, title, _TRUNCATE);
+    wcsncpy_s(nid.szInfo, text, _TRUNCATE);
+    return Shell_NotifyIconW(NIM_MODIFY, &nid) ? 1 : 0;
 }
 
 uint64_t zshot_plat_poll_events(uint64_t host, uint32_t wait_ms, ZshotPlatEvent *out, size_t cap) {
@@ -1040,6 +1063,10 @@ void zshot_plat_focus_window_under(int32_t sx, int32_t sy, uint64_t exclude_hwnd
     }
 }
 
+// Where Task Manager and Windows Settings remember which entries of the Run key are switched off.
+static const wchar_t *const kStartupApprovedKey =
+    L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+
 int32_t zshot_plat_autostart_get(void) {
     wchar_t buf[1024]{};
     DWORD cb = sizeof(buf);
@@ -1052,12 +1079,19 @@ int32_t zshot_plat_autostart_get(void) {
         buf,
         &cb
     );
-    return (st == ERROR_SUCCESS) ? 1 : 0;
+    if (st != ERROR_SUCCESS) return 0;
+    // An odd first byte means switched off. Entries that were never touched have no value.
+    BYTE approved[64]{};
+    cb = sizeof(approved);
+    st = RegGetValueW(HKEY_CURRENT_USER, kStartupApprovedKey, L"Zshot", RRF_RT_REG_BINARY, nullptr, approved, &cb);
+    return (st == ERROR_SUCCESS && cb > 0 && (approved[0] & 1u) != 0) ? 2 : 1;
 }
 
 int32_t zshot_plat_autostart_set(int32_t enabled) {
     static const wchar_t *kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     static const wchar_t *kVal = L"Zshot";
+    // The choice made here replaces an earlier one made in Task Manager.
+    RegDeleteKeyValueW(HKEY_CURRENT_USER, kStartupApprovedKey, kVal);
     if (!enabled) {
         LSTATUS st = RegDeleteKeyValueW(HKEY_CURRENT_USER, kRunKey, kVal);
         return (st == ERROR_SUCCESS || st == ERROR_FILE_NOT_FOUND) ? 1 : 0;

@@ -18,4 +18,5 @@ Copy-Item "$root\dist\onnxruntime.dll", "$root\dist\onnxruntime-LICENSE.txt", "$
 foreach ($dll in "msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1.dll") {
     Copy-Item (Join-Path $crt.FullName $dll) $Dir
 }
-Copy-Item "$root\models\v6\*" "$Dir\models\v6"
+# The small model is most of the size; the program downloads it on request.
+Copy-Item "$root\models\v6\*tiny*" "$Dir\models\v6"

@@ -33,6 +33,7 @@ struct App {
     settings: Settings,
     /// Times the current screenshot until it is on the screen.
     shot_perf: Option<PerfSession>,
+    downloading_model: bool,
     running: bool,
     host: Host,
 }
@@ -67,7 +68,8 @@ impl App {
         let renderer = Renderer::new(capturer.device()).ok_or_else(|| failed("renderer"))?;
         let host = Host::new().ok_or_else(|| failed("message window"))?;
         let bindings = HotkeyBindings::from(&settings.hotkeys);
-        match host.install_hotkeys(&bindings) {
+        let hook = host.install_hotkeys(&bindings);
+        match &hook {
             HookMode::LowLevelHook => {}
             mode => log(format!("keyboard hook not installed: {mode:?}")),
         }
@@ -75,7 +77,7 @@ impl App {
             return Err(failed("tray icon"));
         }
         let overlay = Overlay::new(capturer.clone(), renderer.clone());
-        Ok(Self {
+        let this = Self {
             overlay: overlay.ok_or_else(|| failed("overlay"))?,
             pins: Pins::new(renderer.clone()),
             settings_window: None,
@@ -84,13 +86,75 @@ impl App {
             capturer,
             settings,
             shot_perf: None,
+            downloading_model: false,
             running: true,
             host,
-        })
+        };
+        this.report_missing_hotkeys(&hook);
+        Ok(this)
+    }
+
+    /// Tells the user about a problem that is not visible anywhere else.
+    fn report(&self, title: &str, detail: &str) {
+        log(format!("{title}: {detail}"));
+        if !self.host.notify(title, detail) {
+            log("notification cannot be shown");
+        }
+    }
+
+    fn report_missing_hotkeys(&self, hook: &HookMode) {
+        let missing: Vec<String> = hook.missing().iter().map(ToString::to_string).collect();
+        if !missing.is_empty() {
+            let detail = format!(
+                "{} 已被其他程序占用，请在设置里换一个。托盘图标仍可截图。",
+                missing.join("、")
+            );
+            self.report("快捷键不可用", &detail);
+        }
+    }
+
+    /// A driver that is updated or crashes takes everything on the graphics device with it.
+    /// Moves to a new device if that happened, and returns whether it did.
+    fn replace_lost_device(&mut self) -> bool {
+        if !self.capturer.is_lost() {
+            return false;
+        }
+        log("graphics device lost");
+        let Some(capturer) = Capturer::new() else {
+            log("cannot create capturer");
+            return false;
+        };
+        let Some(renderer) = Renderer::new(capturer.device()) else {
+            log("cannot create renderer");
+            return false;
+        };
+        if !self
+            .overlay
+            .replace_device(capturer.clone(), renderer.clone())
+        {
+            log("cannot create overlay");
+            return false;
+        }
+        self.pins.replace_device(renderer.clone());
+        if let Some(window) = &mut self.settings_window
+            && !window.replace_device(renderer.clone())
+        {
+            self.host.stop_recording();
+            self.settings_window = None;
+        }
+        self.renderer = renderer;
+        // This drops the old capturer. Only then can the new one duplicate the monitors.
+        self.capturer = capturer;
+        self.capturer.warm_up();
+        true
     }
 
     fn run(&mut self) {
         while self.running {
+            let was_open = self.overlay.is_open();
+            if self.replace_lost_device() && was_open {
+                self.report("截图已取消", "显卡驱动刚刚重置，请重新截图。");
+            }
             // Both polls dispatch the messages of all windows. The renderer goes first because
             // it keeps texts of the input method apart that arrive in quick succession.
             let mut idle = self.handle_ui_events(0);
@@ -130,9 +194,7 @@ impl App {
 
     fn host_event(&mut self, event: platform::Event) {
         match event {
-            platform::Event::Shot(Shot::Region) => self.take_region(false),
-            platform::Event::Shot(Shot::CopyOnly) => self.take_region(true),
-            platform::Event::Shot(Shot::Fullscreen) => self.take_fullscreen(),
+            platform::Event::Shot(shot) => self.take(shot),
             platform::Event::OpenSettings => self.open_settings(),
             platform::Event::HotkeyRecorded(hotkey) => match &mut self.settings_window {
                 Some(window) => {
@@ -195,19 +257,45 @@ impl App {
                     window.update_checked(result);
                 }
             }
+            Done::ModelProgress(percent) => {
+                if let Some(window) = &mut self.settings_window {
+                    window.model_progress(percent);
+                }
+            }
+            Done::ModelDownloaded(result) => {
+                self.downloading_model = false;
+                match (&mut self.settings_window, result) {
+                    (Some(window), result) => window.model_downloaded(result),
+                    (None, Err(e)) => self.report("文字识别", &e.to_string()),
+                    (None, Ok(())) => {}
+                }
+            }
         }
     }
 
-    fn take_region(&mut self, copy_only: bool) {
+    fn take(&mut self, shot: Shot) {
         if self.overlay.is_open() {
             return;
         }
         self.cancel_recording();
-        let mut perf = PerfSession::start("T2");
-        let Some(frame) = self.capturer.capture() else {
-            log("capture failed");
-            return;
+        let attempt = |app: &mut Self| match shot {
+            Shot::Region => app.take_region(false),
+            Shot::CopyOnly => app.take_region(true),
+            Shot::Fullscreen => app.take_fullscreen(),
         };
+        let mut result = attempt(self);
+        if result.is_err() && self.replace_lost_device() {
+            result = attempt(self);
+        }
+        if let Err(e) = result {
+            self.report("截图失败", &e.to_string());
+        }
+    }
+
+    fn take_region(&mut self, copy_only: bool) -> Result<()> {
+        let mut perf = PerfSession::start("T2");
+        let frame = self.capturer.capture();
+        let frame = frame.ok_or_else(|| Error::new("无法读取屏幕内容。"))?;
         perf.mark("T3");
         let (rect, hdr, duplication) = (frame.rect(), frame.is_hdr(), frame.used_duplication());
         let windows: Vec<IRect> = platform::snap_windows(self.overlay.hwnd())
@@ -219,8 +307,11 @@ impl App {
             .overlay
             .open(frame, &windows, &self.settings.screenshot, copy_only)
         {
-            log("overlay cannot be shown");
-            return;
+            return Err(Error::new("无法显示截图界面。"));
+        }
+        if self.capturer.is_lost() {
+            self.overlay.close();
+            return Err(Error::new("显卡驱动刚刚重置。"));
         }
         perf.mark("T6");
         self.shot_perf = Some(perf);
@@ -228,22 +319,15 @@ impl App {
             "overlay open: {}x{} hdr={hdr} duplication={duplication}",
             rect.w, rect.h
         ));
+        Ok(())
     }
 
-    fn take_fullscreen(&mut self) {
-        if self.overlay.is_open() {
-            return;
-        }
-        self.cancel_recording();
+    fn take_fullscreen(&mut self) -> Result<()> {
         let mut perf = PerfSession::start("T2");
-        let Some(image) = self
-            .capturer
-            .capture_foreground()
+        let frame = self.capturer.capture_foreground();
+        let image = frame
             .and_then(|frame| frame.read_all())
-        else {
-            log("fullscreen capture failed");
-            return;
-        };
+            .ok_or_else(|| Error::new("无法读取屏幕内容。"))?;
         perf.mark("T3");
         self.export(&Export {
             image,
@@ -251,6 +335,7 @@ impl App {
         });
         perf.mark("T7");
         perf.write_log();
+        Ok(())
     }
 
     fn overlay_action(&mut self, action: overlay::Action) {
@@ -259,7 +344,7 @@ impl App {
             overlay::Action::Export(export) => self.export(&export),
             overlay::Action::Pin { image, x, y } => {
                 if !self.pins.add(image, x, y) {
-                    log("pin cannot be shown");
+                    self.report("贴图失败", "无法创建贴图窗口。");
                 }
             }
             overlay::Action::Recognize { request, image } => {
@@ -294,8 +379,9 @@ impl App {
             settings::Action::HotkeysChanged => {
                 self.host.stop_recording();
                 self.settings_changed();
-                self.host
-                    .update_hotkeys(&HotkeyBindings::from(&self.settings.hotkeys));
+                let bindings = HotkeyBindings::from(&self.settings.hotkeys);
+                let hook = self.host.update_hotkeys(&bindings);
+                self.report_missing_hotkeys(&hook);
             }
             settings::Action::StartRecording => {
                 if !self.host.start_recording() {
@@ -307,6 +393,14 @@ impl App {
                 self.worker.test_translation(config, api_key);
             }
             settings::Action::CheckForUpdate => self.worker.check_for_update(),
+            settings::Action::DownloadModel => {
+                // The window may have been closed and opened again since the download started.
+                if !self.downloading_model {
+                    self.downloading_model = true;
+                    let dir = ocr::models_dir(self.settings.ocr.models_dir.as_deref());
+                    self.worker.download_model(dir);
+                }
+            }
             settings::Action::Close => {
                 self.host.stop_recording();
                 self.settings_window = None;
@@ -340,11 +434,11 @@ impl App {
             destination,
             Destination::Clipboard | Destination::ClipboardAndFile
         ) {
-            let copied = platform::copy_image(image);
-            log(format!(
-                "clipboard: {size} {}",
-                if copied { "copied" } else { "failed" }
-            ));
+            if platform::copy_image(image) {
+                log(format!("clipboard: {size} copied"));
+            } else {
+                self.report("复制失败", "剪贴板可能正被其他程序占用，请重试。");
+            }
         }
         if *destination == Destination::Clipboard {
             return;
@@ -363,7 +457,7 @@ impl App {
         };
         match save_png(image, &path) {
             Ok(()) => log(format!("saved: {} ({size})", path.display())),
-            Err(e) => log(format!("cannot save {}: {e}", path.display())),
+            Err(e) => self.report("保存失败", &format!("{e}\n{}", path.display())),
         }
     }
 }

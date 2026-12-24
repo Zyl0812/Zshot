@@ -40,6 +40,7 @@ unsafe extern "C" {
     fn zshot_cap_shutdown(ctx: u64);
     fn zshot_cap_warm_up(ctx: u64);
     fn zshot_cap_d3d11_device(ctx: u64) -> u64;
+    fn zshot_cap_device_lost(ctx: u64) -> i32;
     fn zshot_cap_enum_monitors(ctx: u64, out: *mut Monitor, cap: usize) -> u64;
     fn zshot_cap_monitor_from_foreground(ctx: u64) -> u64;
     fn zshot_cap_capture(ctx: u64, monitor: u64, out: *mut FrameInfo) -> i32;
@@ -115,6 +116,12 @@ impl Capturer {
     /// The `ID3D11Device`, valid as long as the capturer.
     pub fn device(&self) -> u64 {
         unsafe { zshot_cap_d3d11_device(self.0.0) }
+    }
+
+    /// Whether the graphics device stopped working, for example because its driver was updated.
+    /// It never recovers; a new capturer is needed.
+    pub fn is_lost(&self) -> bool {
+        unsafe { zshot_cap_device_lost(self.0.0) != 0 }
     }
 
     pub fn monitors(&self) -> Vec<Monitor> {
@@ -250,6 +257,7 @@ mod tests {
     fn monitors_are_listed() {
         let capturer = Capturer::new().unwrap();
         assert_ne!(capturer.device(), 0);
+        assert!(!capturer.is_lost());
         let monitors = capturer.monitors();
         assert!(!monitors.is_empty());
         for monitor in monitors {

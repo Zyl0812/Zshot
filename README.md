@@ -74,9 +74,9 @@ Zshot 最初基于 [Starshot](https://github.com/loliri/Starshot) 二次开发�
 
 选区里的文字一键提取，识别结果可整段复制。
 
-- 模型是 **PP-OCRv6 Small**，随发布包一起分发，装完即用，不需要联网下载
-- 「设置 → 文字识别」可开启**快速模式**（PP-OCRv6 Tiny），识别快约 3 倍；代价是不支持日文，部分繁体字认不出，所以默认关闭
-- 多语言单模型：简体中文、繁体中文、英文、日文及拉丁语系
+- 发布包自带 **PP-OCRv6 Tiny**，装完即用，不需要联网；不支持日文，部分繁体字认不出
+- 需要日文或更高的准确率时，在「设置 → 文字识别与翻译」下载**标准模型**（PP-OCRv6 Small，约 31 MB），之后自动使用它，同样离线识别
+- 标准模型支持简体中文、繁体中文、英文、日文及拉丁语系；下载后可开启**快速模式**换回 Tiny，识别快约 3 倍
 - **全程本地推理，截图不上传**
 - 首次调用加载模型约 160 ms，之后会话保留 60 秒，空闲超时自动释放，不长期占内存
 
@@ -178,7 +178,7 @@ cargo test --workspace   # 单元测试
 cargo clippy --workspace --all-targets --locked -- -D warnings   # CI 同款检查
 ```
 
-程序在 exe 旁边找 `onnxruntime.dll` 和 `models\v6\`。模型已入库；`onnxruntime.dll` 由 `installer\onnxruntime.ps1` 从微软官方发布包下载并校验。直接跑 `target\` 里的构建时没有它们，截图和标注不受影响，但取字不可用。
+程序在 exe 旁边找 `onnxruntime.dll` 和 `models\v6\`。两个模型都已入库，发布包只收 Tiny；`onnxruntime.dll` 由 `installer\onnxruntime.ps1` 从微软官方发布包下载并校验。直接跑 `target\` 里的构建时没有它们，截图和标注不受影响，但取字不可用。
 
 ### 调试与性能 flags
 
@@ -202,7 +202,7 @@ HDR 屏幕下捕获走 scRGB + GPU tone mapping，理论上不会发灰。若遇
 首次调用要加载 ONNX 模型（约 160~400 ms），之后 60 秒内复用同一会话。稳定后小选区不到 0.1 秒，文字很多的大选区约 1 秒；嫌慢可以开快速模式。
 
 **OCR 认不出某种语言？**
-PP-OCRv6 Small 覆盖中日英与拉丁语系；快速模式的 Tiny 不含日文，繁体也不全，遇到认不出先关掉它。韩文、阿拉伯文等不在支持范围内。
+自带的 Tiny 不含日文，繁体也不全，先在设置里下载标准模型（Small），并确认快速模式是关闭的。Small 覆盖中日英与拉丁语系；韩文、阿拉伯文等不在支持范围内。
 
 **翻译报错？**
 先确认 Base URL 填的是兼容 OpenAI 格式的地址（通常以 `/v1` 结尾即可，程序会自动补 `/chat/completions`）。错误信息会直接显示 API 返回的状态码。
@@ -230,9 +230,9 @@ Free code signing provided by [SignPath.io](https://signpath.io), certificate by
 
 ### Privacy
 
-Zshot 不会把截图、OCR 结果、API 密钥或任何用户数据发送到用户未显式配置或请求的系统。网络访问只发生在两种情况：用户主动请求的翻译（发往用户自己配置的 API 端点）和针对 GitHub Releases 的更新检查。
+Zshot 不会把截图、OCR 结果、API 密钥或任何用户数据发送到用户未显式配置或请求的系统。网络访问只发生在三种情况：用户主动请求的翻译（发往用户自己配置的 API 端点）、针对 GitHub Releases 的更新检查，以及用户在设置里点击下载标准 OCR 模型（来自 ModelScope 或 GitHub，下载后校验 SHA-256）。
 
-Zshot does not transfer screenshots, OCR results, API keys, or other user data to systems not explicitly configured or requested by the user. Network access only occurs for user-requested translation through the configured API endpoint and update checks against GitHub Releases.
+Zshot does not transfer screenshots, OCR results, API keys, or other user data to systems not explicitly configured or requested by the user. Network access only occurs for user-requested translation through the configured API endpoint, update checks against GitHub Releases, and the user-requested download of the standard OCR model from ModelScope or GitHub.
 
 ## 许可证
 

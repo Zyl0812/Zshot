@@ -82,6 +82,13 @@ unsafe extern "C" {
         fullscreen_len: usize,
     );
     fn zshot_plat_tray_destroy(host: u64);
+    fn zshot_plat_tray_notify(
+        host: u64,
+        title: *const u8,
+        title_len: usize,
+        text: *const u8,
+        text_len: usize,
+    ) -> i32;
     fn zshot_plat_poll_events(host: u64, wait_ms: u32, out: *mut RawEvent, cap: usize) -> u64;
     fn zshot_plat_clipboard_set_dib(
         bgra: *const u8,
@@ -120,10 +127,42 @@ unsafe extern "C" {
     ) -> u64;
 }
 
+#[link(name = "bcrypt")]
+unsafe extern "system" {
+    fn BCryptHash(
+        algorithm: usize,
+        secret: *const u8,
+        secret_len: u32,
+        input: *const u8,
+        input_len: u32,
+        output: *mut u8,
+        output_len: u32,
+    ) -> i32;
+}
+
 #[link(name = "user32")]
 unsafe extern "system" {
     fn GetDpiForSystem() -> u32;
     fn PostMessageW(hwnd: u64, message: u32, wparam: usize, lparam: isize) -> i32;
+}
+
+/// The SHA-256 checksum in lower case hex digits.
+pub fn sha256(data: &[u8]) -> String {
+    const BCRYPT_SHA256_ALG_HANDLE: usize = 0x41;
+    let mut hash = [0; 32];
+    let status = unsafe {
+        BCryptHash(
+            BCRYPT_SHA256_ALG_HANDLE,
+            std::ptr::null(),
+            0,
+            data.as_ptr(),
+            data.len() as u32,
+            hash.as_mut_ptr(),
+            hash.len() as u32,
+        )
+    };
+    assert_eq!(status, 0, "SHA-256 is part of Windows");
+    hash.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Collects text that a native function writes into a buffer, returning its length.
@@ -234,12 +273,35 @@ impl Event {
 }
 
 /// How hotkeys are received.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HookMode {
     LowLevelHook,
     /// Works without a hook, but not for keys that others registered first.
-    RegisterHotKey,
-    Unavailable,
+    RegisterHotKey {
+        missing: Vec<Hotkey>,
+    },
+}
+
+impl HookMode {
+    /// `raw` is negative for the hook, or has a bit for each registered hotkey.
+    fn from_raw(raw: i32, bindings: &HotkeyBindings) -> Self {
+        if raw < 0 {
+            return Self::LowLevelHook;
+        }
+        let hotkeys = [bindings.region, bindings.copy_only, bindings.fullscreen];
+        let missing = (0..).zip(hotkeys).filter(|(bit, _)| raw & (1 << bit) == 0);
+        Self::RegisterHotKey {
+            missing: missing.map(|(_, hotkey)| hotkey).collect(),
+        }
+    }
+
+    /// The hotkeys that do nothing.
+    pub fn missing(&self) -> &[Hotkey] {
+        match self {
+            Self::LowLevelHook => &[],
+            Self::RegisterHotKey { missing } => missing,
+        }
+    }
 }
 
 /// The hidden window that owns the tray icon and the keyboard hook. Both disappear with it.
@@ -262,15 +324,12 @@ impl Host {
     }
 
     pub fn install_hotkeys(&self, bindings: &HotkeyBindings) -> HookMode {
-        match unsafe { zshot_plat_hook_install(self.0, bindings) } {
-            1 => HookMode::LowLevelHook,
-            2 => HookMode::RegisterHotKey,
-            _ => HookMode::Unavailable,
-        }
+        let raw = unsafe { zshot_plat_hook_install(self.0, bindings) };
+        HookMode::from_raw(raw, bindings)
     }
 
-    pub fn update_hotkeys(&self, bindings: &HotkeyBindings) {
-        unsafe { zshot_plat_hook_update(self.0, bindings) };
+    pub fn update_hotkeys(&self, bindings: &HotkeyBindings) -> HookMode {
+        let raw = unsafe { zshot_plat_hook_update(self.0, bindings) };
         let [region, copy_only, fullscreen] = labels(bindings);
         unsafe {
             zshot_plat_tray_update_hints(
@@ -283,6 +342,21 @@ impl Host {
                 fullscreen.len(),
             );
         }
+        HookMode::from_raw(raw, bindings)
+    }
+
+    /// Shows a warning next to the tray icon. Windows may hold it back, for example during a game.
+    pub fn notify(&self, title: &str, text: &str) -> bool {
+        let shown = unsafe {
+            zshot_plat_tray_notify(
+                self.0,
+                title.as_ptr(),
+                title.len(),
+                text.as_ptr(),
+                text.len(),
+            )
+        };
+        shown != 0
     }
 
     /// Reports the next key combination as an event instead of acting on it.
@@ -402,9 +476,22 @@ pub fn focus_window_under(x: i32, y: i32, exclude: u64) {
     unsafe { zshot_plat_focus_window_under(x, y, exclude) }
 }
 
-/// Whether Zshot starts with Windows. The registry is the only place where this is stored.
-pub fn autostart() -> bool {
-    unsafe { zshot_plat_autostart_get() != 0 }
+/// Whether Zshot starts with Windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Autostart {
+    On,
+    Off,
+    /// Set up, but switched off in Task Manager or the Windows settings.
+    Blocked,
+}
+
+/// The registry is the only place where this is stored.
+pub fn autostart() -> Autostart {
+    match unsafe { zshot_plat_autostart_get() } {
+        0 => Autostart::Off,
+        2 => Autostart::Blocked,
+        _ => Autostart::On,
+    }
 }
 
 pub fn set_autostart(enabled: bool) -> bool {
@@ -467,6 +554,12 @@ mod tests {
     }
 
     #[test]
+    fn checksums_are_known() {
+        let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(sha256(b"abc"), expected);
+    }
+
+    #[test]
     fn local_time_is_padded() {
         let time = LocalTime {
             year: 2026,
@@ -507,9 +600,10 @@ mod tests {
         let host = Host::new().unwrap();
         assert_ne!(host.hwnd(), 0);
         let bindings = HotkeyBindings::default();
-        assert_ne!(host.install_hotkeys(&bindings), HookMode::Unavailable);
+        assert!(!host.notify("", ""), "there is no icon yet");
+        assert!(host.install_hotkeys(&bindings).missing().is_empty());
         assert!(host.create_tray(&bindings));
-        host.update_hotkeys(&bindings);
+        assert!(host.update_hotkeys(&bindings).missing().is_empty());
         const WM_APP_HOTKEY: u32 = 0x8000;
         const WM_APP_SETTINGS: u32 = 0x8002;
         unsafe {
@@ -522,6 +616,16 @@ mod tests {
         );
         assert!(host.start_recording());
         host.stop_recording();
+    }
+
+    #[test]
+    fn hotkeys_taken_by_others_are_known() {
+        let bindings = HotkeyBindings::default();
+        let missing = |raw| HookMode::from_raw(raw, &bindings).missing().to_vec();
+        assert_eq!(missing(-1), []);
+        assert_eq!(missing(7), []);
+        assert_eq!(missing(5), [bindings.copy_only]);
+        assert_eq!(missing(0).len(), 3);
     }
 
     #[test]

@@ -459,6 +459,7 @@ struct CapturedFrame {
 struct CaptureCtx {
     SRWLOCK mu = SRWLOCK_INIT;
     GpuPipeline gpu{};
+    IDXGIFactory1 *software_factory = nullptr; // only set on the software adapter
     bool ro_initialized = false;
     DWORD ro_init_tid = 0;
     ABI::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice *winrt_device = nullptr;
@@ -1316,6 +1317,10 @@ uint64_t zshot_cap_init(void) {
             DXGI_ADAPTER_DESC desc{};
             if (SUCCEEDED(ad->GetDesc(&desc))) {
                 c->gpu.adapter_luid = desc.AdapterLuid;
+                // Microsoft Basic Render Driver, used while no real driver is running.
+                if (desc.VendorId == 0x1414u && desc.DeviceId == 0x8Cu) {
+                    ad->GetParent(__uuidof(IDXGIFactory1), reinterpret_cast<void **>(&c->software_factory));
+                }
             }
             ad->Release();
         }
@@ -1346,6 +1351,7 @@ void zshot_cap_shutdown(uint64_t ctx) {
     safe_release(c->live_sdr_tex);
     safe_release(c->warm_item);
     safe_release(c->winrt_device);
+    safe_release(c->software_factory);
     release_gpu_pipeline(c->gpu);
     bool do_ro_uninit = c->ro_initialized && (c->ro_init_tid == GetCurrentThreadId());
     ReleaseSRWLockExclusive(&c->mu);
@@ -1385,6 +1391,13 @@ void zshot_cap_warm_up(uint64_t ctx) {
 uint64_t zshot_cap_d3d11_device(uint64_t ctx) {
     if (!ctx) return 0;
     return reinterpret_cast<uint64_t>(reinterpret_cast<CaptureCtx *>(ctx)->gpu.device);
+}
+
+int32_t zshot_cap_device_lost(uint64_t ctx) {
+    if (!ctx) return 0;
+    auto *c = reinterpret_cast<CaptureCtx *>(ctx);
+    if (FAILED(c->gpu.device->GetDeviceRemovedReason())) return 1;
+    return (c->software_factory && !c->software_factory->IsCurrent()) ? 1 : 0;
 }
 
 uint64_t zshot_cap_enum_monitors(uint64_t ctx, ZshotMonitorInfo *out, size_t cap) {

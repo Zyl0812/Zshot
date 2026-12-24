@@ -8,7 +8,7 @@ use std::thread;
 use crate::config::TranslationConfig;
 use crate::error::Result;
 use crate::image::Image;
-use crate::ocr::Engine;
+use crate::ocr::{self, Engine};
 use crate::perf;
 use crate::platform::Waker;
 use crate::translate;
@@ -33,6 +33,9 @@ pub enum Done {
     },
     TranslationTested(Result<String>),
     UpdateChecked(Result<Release>),
+    /// How many percent of the small model have arrived.
+    ModelProgress(u8),
+    ModelDownloaded(Result<()>),
 }
 
 /// Reports outcomes and wakes the main thread for them.
@@ -93,6 +96,16 @@ impl Worker {
 
     pub fn check_for_update(&self) {
         self.spawn(|| Done::UpdateChecked(update::latest()));
+    }
+
+    /// Puts the small model into `dir`.
+    pub fn download_model(&self, dir: PathBuf) {
+        let reporter = self.reporter.clone();
+        self.spawn(move || {
+            Done::ModelDownloaded(ocr::download_small(&dir, |percent| {
+                reporter.report(Done::ModelProgress(percent));
+            }))
+        });
     }
 
     /// Network requests may take minutes, so each gets a thread of its own.

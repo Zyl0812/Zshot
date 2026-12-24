@@ -14,7 +14,7 @@ use crate::hotkey::HotkeyBindings;
 use crate::ocr::{self, Engine, Model};
 use crate::overlay::Overlay;
 use crate::perf::{self, Percentiles};
-use crate::platform::{self, HookMode, Host, LocalTime, SingleInstance};
+use crate::platform::{self, Host, LocalTime, SingleInstance};
 use crate::png_codec;
 use crate::render::{Input, Renderer};
 use crate::update;
@@ -137,7 +137,7 @@ fn self_test() -> Result<()> {
         model.map_or("missing", Model::label),
         start.elapsed().as_millis(),
     );
-    if hook == HookMode::Unavailable || !tray || !overlay {
+    if hook.missing().len() == 3 || !tray || !overlay {
         return Err(Error::new("self test failed"));
     }
     Ok(())

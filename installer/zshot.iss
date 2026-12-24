@@ -48,6 +48,14 @@ Source: "{#Payload}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs cr
 ; Left over from 0.3.0 and older.
 Type: files; Name: "{app}\DirectML.dll"
 
+[UninstallDelete]
+; The model that the program downloads.
+Type: files; Name: "{app}\models\v6\PP-OCRv6_*_small.onnx"
+Type: files; Name: "{app}\models\v6\ppocrv6_dict.txt"
+Type: dirifempty; Name: "{app}\models\v6"
+Type: dirifempty; Name: "{app}\models"
+Type: dirifempty; Name: "{app}"
+
 [Icons]
 Name: "{group}\Zshot"; Filename: "{app}\Zshot.exe"
 Name: "{group}\卸载 Zshot"; Filename: "{uninstallexe}"

@@ -247,6 +247,21 @@ impl Overlay {
         })
     }
 
+    /// Moves to another graphics device. Closes the overlay, because its frame is lost with the
+    /// old one. Returns whether it worked.
+    pub fn replace_device(&mut self, capturer: Capturer, renderer: Renderer) -> bool {
+        let Some(window) = renderer.create_overlay() else {
+            return false;
+        };
+        self.close();
+        self.screen = Screen {
+            capturer,
+            renderer,
+            window,
+        };
+        true
+    }
+
     pub fn is_open(&self) -> bool {
         self.shot.is_some()
     }
@@ -1430,6 +1445,18 @@ mod tests {
         assert_eq!(cut(1036), IRect::from_edges(0, 0, 1920, 1036));
         let low = IRect::new(0, 100, 200, 20);
         assert!(hole_beside_bar(low, IRect::new(0, 90, 200, 44)).h >= 0);
+    }
+
+    #[test]
+    fn another_device_can_take_over() {
+        let mut f = Fixture::new();
+        f.open_and_select();
+        let capturer = Capturer::new().unwrap();
+        let renderer = Renderer::new(capturer.device()).unwrap();
+        assert!(f.overlay.replace_device(capturer, renderer));
+        assert!(!f.overlay.is_open());
+        f.open_and_select();
+        assert_export(f.key(key::C, true), Destination::Clipboard);
     }
 
     #[test]

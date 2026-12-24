@@ -10,7 +10,7 @@ use crate::geom::{self, IRect, Point, Rect};
 use crate::hotkey::Hotkey;
 use crate::ocr::{self, Model};
 use crate::perf;
-use crate::platform::{self, Shot};
+use crate::platform::{self, Autostart, Shot};
 use crate::render::{
     Button, Cursor, DrawList, Event, Icon, Input, Modifiers, Renderer, Window, key, text,
 };
@@ -71,6 +71,9 @@ pub enum Action {
     },
     /// Report the latest release with [`SettingsWindow::update_checked`].
     CheckForUpdate,
+    /// Get the small model and report it with [`SettingsWindow::model_progress`] and
+    /// [`SettingsWindow::model_downloaded`].
+    DownloadModel,
     Close,
 }
 
@@ -130,6 +133,7 @@ enum Target {
     StrokeWidth(f32),
     MosaicBlock(u32),
     FastMode,
+    DownloadModel,
     PickModelsDir,
     ResetModelsDir,
     Field(Field),
@@ -221,8 +225,11 @@ pub struct SettingsWindow {
     checking: bool,
     /// A newer release, once one was found.
     release: Option<Release>,
-    autostart: bool,
+    autostart: Autostart,
     model: Option<Model>,
+    has_small_model: bool,
+    /// How many percent of the small model have been downloaded.
+    download: Option<u8>,
     save_dir: PathBuf,
 
     /// Physical size of the content.
@@ -242,11 +249,16 @@ fn window_size(size: (f32, f32), scale: f32, screen: (i32, i32)) -> (i32, i32) {
     (limit(size.0, screen.0, 40), limit(size.1, screen.1, 80))
 }
 
+/// The main monitor without the taskbar.
+fn screen_size() -> (i32, i32) {
+    let screen = platform::work_area(IRect::new(0, 0, 1, 1));
+    (screen.w, screen.h)
+}
+
 impl SettingsWindow {
     pub fn open(renderer: Renderer, settings: Settings) -> Option<Self> {
         let scale = platform::system_scale();
-        let screen = platform::work_area(IRect::new(0, 0, 1, 1));
-        let screen = (screen.w, screen.h);
+        let screen = screen_size();
         let size = window_size(WINDOW_SIZE, scale, screen);
         let min_size = window_size(WINDOW_MIN_SIZE, scale, screen);
         let window = renderer.create_settings(size, min_size)?;
@@ -265,6 +277,8 @@ impl SettingsWindow {
             release: None,
             autostart: platform::autostart(),
             model: None,
+            has_small_model: false,
+            download: None,
             save_dir: settings.save_dir(&platform::pictures_dir()),
             size,
             scale: window.scale(),
@@ -282,6 +296,22 @@ impl SettingsWindow {
         Some(this)
     }
 
+    /// Moves to another graphics device without losing any input. Returns whether it worked.
+    pub fn replace_device(&mut self, renderer: Renderer) -> bool {
+        let min_size = window_size(WINDOW_MIN_SIZE, self.scale, screen_size());
+        // A minimised window has no size.
+        let (w, h) = self.size;
+        let size = (w.max(min_size.0), h.max(min_size.1));
+        let Some(window) = renderer.create_settings(size, min_size) else {
+            return false;
+        };
+        self.window = window;
+        self.size = size;
+        self.renderer = renderer;
+        self.redraw();
+        true
+    }
+
     pub fn focus(&self) {
         self.window.focus();
     }
@@ -293,6 +323,7 @@ impl SettingsWindow {
     fn find_model(&mut self) {
         let dir = ocr::models_dir(self.settings.ocr.models_dir.as_deref());
         self.model = Model::available(self.settings.ocr.fast, &dir);
+        self.has_small_model = Model::Small.is_in(&dir);
     }
 
     fn succeed(&mut self, message: impl Into<String>) {
@@ -368,6 +399,23 @@ impl SettingsWindow {
         self.redraw();
     }
 
+    /// The download that [`Action::DownloadModel`] started has got this far.
+    pub fn model_progress(&mut self, percent: u8) {
+        self.download = Some(percent);
+        self.redraw();
+    }
+
+    /// Answers [`Action::DownloadModel`].
+    pub fn model_downloaded(&mut self, result: Result<()>) {
+        self.download = None;
+        self.find_model();
+        match result {
+            Ok(()) => self.succeed("标准模型已下载"),
+            Err(e) => self.fail(e.to_string()),
+        }
+        self.redraw();
+    }
+
     /// Answers [`Action::CheckForUpdate`].
     pub fn update_checked(&mut self, result: Result<Release>) {
         self.checking = false;
@@ -417,6 +465,11 @@ impl SettingsWindow {
             }
             Input::Focus(false) => {
                 self.store_api_key();
+                self.redraw();
+            }
+            Input::Focus(true) => {
+                // It can also be changed in Task Manager.
+                self.autostart = platform::autostart();
                 self.redraw();
             }
             Input::Wheel { notches, .. } => {
@@ -669,6 +722,14 @@ impl SettingsWindow {
                 self.find_model();
                 Some(Action::Changed)
             }
+            Target::DownloadModel => {
+                if self.download.is_some() {
+                    return None;
+                }
+                self.download = Some(0);
+                self.succeed("正在下载标准模型…");
+                Some(Action::DownloadModel)
+            }
             Target::PickModelsDir => {
                 let current = ocr::models_dir(self.settings.ocr.models_dir.as_deref());
                 let dir = platform::pick_folder(self.window.hwnd(), &current)?;
@@ -720,12 +781,12 @@ impl SettingsWindow {
                 Some(Action::HotkeysChanged)
             }
             Target::Autostart => {
-                let done = platform::set_autostart(!self.autostart);
+                let done = platform::set_autostart(self.autostart != Autostart::On);
                 self.autostart = platform::autostart();
                 match (done, self.autostart) {
-                    (false, _) => self.fail("开机启动设置失败"),
-                    (true, true) => self.succeed("已开启开机自启动"),
-                    (true, false) => self.succeed("已关闭开机自启动"),
+                    (true, Autostart::On) => self.succeed("已开启开机自启动"),
+                    (true, Autostart::Off) => self.succeed("已关闭开机自启动"),
+                    _ => self.fail("开机启动设置失败"),
                 }
                 None
             }
@@ -1276,9 +1337,20 @@ impl SettingsWindow {
             text::RIGHT | text::MIDDLE,
         );
 
-        let description = "改用更小的模型，识别快约 3 倍。不支持日文，部分繁体字认不出。";
-        let card = p.card(CARD_HEIGHT, "快速模式 (PP-OCRv6 Tiny)", description);
-        p.toggle(card, self.settings.ocr.fast, Target::FastMode);
+        if self.has_small_model {
+            let description = "改用更小的模型，识别快约 3 倍。不支持日文，部分繁体字认不出。";
+            let card = p.card(CARD_HEIGHT, "快速模式 (PP-OCRv6 Tiny)", description);
+            p.toggle(card, self.settings.ocr.fast, Target::FastMode);
+        } else {
+            let description = "识别更准，支持日文和完整的繁体字。下载后离线使用。";
+            let card = p.card(CARD_HEIGHT, "标准模型 (PP-OCRv6 Small)", description);
+            let button = Rect::new(card.right() - 138.0, card.y + 19.0, 122.0, CONTROL_HEIGHT);
+            let label = match self.download {
+                Some(percent) => format!("下载中 {percent}%"),
+                None => "下载 (31 MB)".into(),
+            };
+            p.button(button, &label, true, Target::DownloadModel);
+        }
 
         let card = p.card(96.0, "OCR 模型目录", "留空则使用安装目录里的 models\\v6。");
         let row = Rect::new(
@@ -1501,9 +1573,12 @@ impl SettingsWindow {
 
     fn draw_general(&self, p: &mut Painter) {
         p.heading("启动");
-        let description = "写入当前用户的 Run 注册表项，不需要管理员权限。";
+        let description = match self.autostart {
+            Autostart::Blocked => "已在任务管理器或系统设置里被禁用，打开开关即可恢复。",
+            _ => "写入当前用户的 Run 注册表项，不需要管理员权限。",
+        };
         let card = p.card(CARD_HEIGHT, "开机时启动", description);
-        p.toggle(card, self.autostart, Target::Autostart);
+        p.toggle(card, self.autostart == Autostart::On, Target::Autostart);
 
         p.y += 8.0;
         p.heading("维护");
@@ -1640,6 +1715,9 @@ mod tests {
     #[test]
     fn typing_changes_the_translation_settings() {
         let mut w = open();
+        w.settings.ocr.models_dir =
+            Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/v6"));
+        w.find_model();
         w.click(Target::Page(Page::Recognition));
         assert_eq!(w.click(Target::FastMode), Some(Action::Changed));
         assert!(w.settings.ocr.fast);
@@ -1692,6 +1770,36 @@ mod tests {
         assert_eq!(w.settings.hotkeys.fullscreen, "PrtSc");
         assert_eq!(w.click(Target::ResetHotkeys), Some(Action::HotkeysChanged));
         assert_eq!(w.settings, Settings::default());
+    }
+
+    #[test]
+    fn missing_model_can_be_downloaded() {
+        let mut w = open();
+        w.click(Target::Page(Page::Recognition));
+        assert_eq!(w.click(Target::DownloadModel), Some(Action::DownloadModel));
+        w.model_progress(43);
+        assert_eq!(w.click(Target::DownloadModel), None);
+        w.model_downloaded(Err(Error::new("no network")));
+        assert!(w.status.is_error);
+        assert_eq!(w.click(Target::DownloadModel), Some(Action::DownloadModel));
+
+        w.settings.ocr.models_dir =
+            Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/v6"));
+        w.model_downloaded(Ok(()));
+        assert_eq!(w.model, Some(Model::Small));
+        assert!(w.clickables.iter().any(|c| c.target == Target::FastMode));
+    }
+
+    #[test]
+    fn another_device_can_take_over() {
+        let mut w = open();
+        w.click(Target::Page(Page::Recognition));
+        w.click(Target::Field(Field::Model));
+        let old = w.window.id();
+        assert!(w.replace_device(Renderer::new(0).unwrap()));
+        assert_ne!(w.window.id(), old);
+        w.type_keys("x");
+        assert!(w.settings.translation.model.ends_with('x'));
     }
 
     #[test]

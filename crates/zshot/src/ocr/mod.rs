@@ -1,6 +1,7 @@
 //! Offline text recognition with PP-OCRv6.
 
 mod detect;
+mod download;
 mod reading_order;
 mod recognize;
 mod resize;
@@ -12,6 +13,7 @@ use std::time::{Duration, Instant};
 use crate::error::{Error, Result};
 use crate::image::Image;
 use detect::TextMap;
+pub use download::download_small;
 use reading_order::Block;
 use recognize::Dictionary;
 use runtime::{Runtime, Session};
@@ -22,8 +24,9 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// A pair of models and the dictionary they were trained with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Model {
+    /// Downloaded on request, see [`download_small`].
     Small,
-    /// About three times faster, but without Japanese.
+    /// Part of the packages. About three times faster, but without Japanese.
     Tiny,
 }
 
@@ -58,19 +61,27 @@ impl Model {
             .find(|file| !file.exists())
     }
 
-    /// The tiny model is only used if it was asked for and is there.
+    pub fn is_in(self, dir: &Path) -> bool {
+        self.missing_file(dir).is_none()
+    }
+
+    /// The model that was asked for, or the other one if only that is there.
     fn pick(fast: bool, dir: &Path) -> Self {
-        if fast && Self::Tiny.missing_file(dir).is_none() {
-            Self::Tiny
+        let (wanted, other) = if fast {
+            (Self::Tiny, Self::Small)
         } else {
-            Self::Small
+            (Self::Small, Self::Tiny)
+        };
+        if !wanted.is_in(dir) && other.is_in(dir) {
+            other
+        } else {
+            wanted
         }
     }
 
-    /// The model that would be used, or `None` if its files are missing.
+    /// The model that would be used, or `None` if there is none.
     pub fn available(fast: bool, dir: &Path) -> Option<Self> {
-        let model = Self::pick(fast, dir);
-        model.missing_file(dir).is_none().then_some(model)
+        Some(Self::pick(fast, dir)).filter(|model| model.is_in(dir))
     }
 
     /// The big model gets no faster with larger batches, only hungrier.
@@ -209,6 +220,7 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::TestDir;
 
     fn workspace() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -255,9 +267,16 @@ mod tests {
         assert_eq!(Model::available(true, &dir), Some(Model::Tiny));
         assert_eq!(Model::available(false, &dir), Some(Model::Small));
         let nowhere = Path::new("no_such_dir");
-        assert_eq!(Model::pick(true, nowhere), Model::Small);
         assert_eq!(Model::available(true, nowhere), None);
         assert_eq!(models_dir(Some(nowhere)), nowhere);
+        for only in [Model::Small, Model::Tiny] {
+            let dir = TestDir::new("models");
+            for file in only.files() {
+                std::fs::write(dir.0.join(file), "").unwrap();
+            }
+            assert_eq!(Model::available(true, &dir.0), Some(only));
+            assert_eq!(Model::available(false, &dir.0), Some(only));
+        }
 
         let image = Image {
             bgra: vec![255; 4],
@@ -267,7 +286,7 @@ mod tests {
         let error = Engine::default()
             .recognize(&image, nowhere, true)
             .unwrap_err();
-        assert!(error.to_string().contains("det_small.onnx"), "{error}");
+        assert!(error.to_string().contains("det_tiny.onnx"), "{error}");
         let empty = Image::default();
         assert!(Engine::default().recognize(&empty, nowhere, true).is_err());
     }

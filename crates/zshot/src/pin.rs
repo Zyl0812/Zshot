@@ -208,6 +208,31 @@ impl Pins {
         }
     }
 
+    /// Moves everything to another graphics device. Annotations in progress are kept.
+    pub fn replace_device(&mut self, renderer: Renderer) {
+        self.pins.retain_mut(|pin| {
+            let texture = renderer.upload(&pin.image);
+            let window = renderer.create_pin(pin.rect.rounded());
+            let (Some(texture), Some(window)) = (texture, window) else {
+                return false;
+            };
+            (pin.texture, pin.window) = (texture, window);
+            // The old window had the mouse.
+            (pin.drag, pin.drawing, pin.pressed_button) = (None, false, None);
+            true
+        });
+        for edit in &mut self.edits {
+            edit.session.release();
+            let place = edit.toolbar.as_ref().and_then(Window::rect);
+            edit.toolbar = place.and_then(|rect| renderer.create_pin_toolbar(rect));
+        }
+        self.renderer = renderer;
+        (0..self.pins.len()).for_each(|index| self.redraw(index));
+        self.edits
+            .iter()
+            .for_each(|edit| edit.draw_toolbar(&mut self.list));
+    }
+
     pub fn len(&self) -> usize {
         self.pins.len()
     }
@@ -1111,6 +1136,27 @@ mod tests {
             let green = |p: &&[u8; 4]| p[1] > 180 && p[0] < 100 && p[2] < 100;
             assert!(pin.image.pixels().iter().filter(green).count() > 20);
         }
+    }
+
+    #[test]
+    fn another_device_can_take_over_while_annotating() {
+        let mut f = Fixture::new(60, 0);
+        f.stitch();
+        f.key(0, key::E, true);
+        f.click_toolbar(Item::Rect);
+        f.drag(Point::new(10.0, 10.0), Point::new(100.0, 40.0));
+        let place = |f: &Fixture| {
+            let toolbar = f.pins.edits[0].toolbar.as_ref().unwrap().rect();
+            (f.pins.pins[1].window.rect(), toolbar)
+        };
+        let before = place(&f);
+        f.pins.replace_device(Renderer::new(0).unwrap());
+        assert_eq!(place(&f), before);
+        f.drag(Point::new(20.0, 20.0), Point::new(90.0, 50.0));
+        assert_eq!(f.session().elements.len(), 2);
+        f.click_toolbar(Item::Complete);
+        assert!(f.pins.edits.is_empty());
+        assert!(f.pins.pins[0].image != solid(60, 60, RED));
     }
 
     #[test]

@@ -33,6 +33,18 @@ int32_t zshot_net_http_request(
     ZshotHttpResult *out_res
 );
 
+// Receives the body of a response piece by piece. Returns 0 to stop.
+typedef int32_t (*ZshotHttpSink)(void *context, const uint8_t *data, size_t len);
+
+// A GET like zshot_net_http_request, for bodies that are large or whose progress matters. `timeout_ms` limits each
+// step, not the whole transfer. out->truncated is 1 if the sink stopped it.
+int32_t zshot_net_http_download(
+    const uint8_t *url_utf8, size_t url_len,
+    uint32_t timeout_ms,
+    ZshotHttpSink sink, void *context,
+    ZshotHttpResult *out_res
+);
+
 // WinRT Windows.Security.Credentials.PasswordVault (shares "Zshot.Translation"/"apiKey" with Rust & C# builds).
 // Returns bytes written to out (>=0), or -1 if not found / error.
 int64_t zshot_net_vault_get(

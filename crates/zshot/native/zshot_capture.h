@@ -42,6 +42,9 @@ uint64_t zshot_cap_init(void);          // returns opaque capture context handle
 void     zshot_cap_shutdown(uint64_t ctx);
 void     zshot_cap_warm_up(uint64_t ctx); // primes persistent DXGI dup + WGC WARM_ITEM off critical path
 uint64_t zshot_cap_d3d11_device(uint64_t ctx);  // returns ID3D11Device* as uint64_t
+// 1 if the device stopped working (driver update, crash or reset) or if it is the software fallback
+// and the graphics adapters have changed since. Nothing created from it can be used any more.
+int32_t  zshot_cap_device_lost(uint64_t ctx);
 
 // Monitor enumeration & queries
 uint64_t zshot_cap_enum_monitors(uint64_t ctx, ZshotMonitorInfo *out, size_t cap);
